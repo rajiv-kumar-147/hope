@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+data/
+.env
+*.session
+*.session-journal
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+.git/
