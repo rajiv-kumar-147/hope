@@ -38,3 +38,25 @@ class ChannelFile:
     mime: str = ""
     size: int = 0
     date: int = 0
+
+
+@dataclass
+class PromptDraft:
+    suggestion: str = ""
+    keywords: list = field(default_factory=list)
+
+
+@dataclass
+class EnhancedPrompt:
+    enhanced: str = ""
+    shot_list: list = field(default_factory=list)
+    viral_keywords: list = field(default_factory=list)
+    provider: str = "template"  # gemini | groq | template
+
+
+@dataclass
+class ClipWindow:
+    start: float = 0.0
+    end: float = 0.0
+    score: float = 0.0
+    label: str = ""
