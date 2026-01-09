@@ -52,3 +52,13 @@ def get_engine():
         _engine_loop = loop
         _SessionFactory = None
     return _engine
+
+
+def get_session_factory():
+    global _SessionFactory
+    engine = get_engine()
+    if _SessionFactory is None:
+        _SessionFactory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+    return _SessionFactory
