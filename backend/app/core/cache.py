@@ -89,3 +89,10 @@ class Cache:
                 )
         except Exception:
             pass
+
+
+def build_cache() -> Cache:
+    from app.core.config import get_settings
+
+    s = get_settings()
+    return Cache(s.UPSTASH_REDIS_REST_URL, s.UPSTASH_REDIS_REST_TOKEN)
