@@ -87,3 +87,17 @@ class Storage:
     @property
     def local_dir(self) -> Path:
         return self._local
+
+
+def build_storage() -> Storage:
+    from app.core.config import get_settings
+
+    s = get_settings()
+    return Storage(
+        endpoint=s.R2_ENDPOINT,
+        access_key=s.R2_ACCESS_KEY,
+        secret_key=s.R2_SECRET_KEY,
+        bucket=s.R2_BUCKET,
+        public_base=s.R2_PUBLIC_BASE_URL,
+        local_dir=s.LOCAL_STORAGE_DIR,
+    )
