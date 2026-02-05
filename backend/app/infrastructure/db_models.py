@@ -53,3 +53,54 @@ class Job(Base):
     checkpoint: Mapped[str] = mapped_column(String(256), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class Prompt(Base):
+    """Trend→prompt builder rows (myidea.md §5 Module 3)."""
+
+    __tablename__ = "prompts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    user_id: Mapped[str] = mapped_column(String(64), default="local", index=True)
+    trend_id: Mapped[str] = mapped_column(String(128), default="")
+    raw: Mapped[str] = mapped_column(Text, default="")
+    enhanced: Mapped[str] = mapped_column(Text, default="")
+    style: Mapped[str] = mapped_column(String(64), default="")
+    ratio: Mapped[str] = mapped_column(String(16), default="9:16")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class MasterVideo(Base):
+    """Generated master videos (trend_id -> prompt_id -> video_id link)."""
+
+    __tablename__ = "master_videos"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    user_id: Mapped[str] = mapped_column(String(64), default="local", index=True)
+    source_id: Mapped[str] = mapped_column(String(32), default="")
+    trend_id: Mapped[str] = mapped_column(String(128), default="")
+    prompt_id: Mapped[str] = mapped_column(String(32), default="")
+    s3_url: Mapped[str] = mapped_column(Text, default="")
+    duration: Mapped[int] = mapped_column(Integer, default=10)
+    status: Mapped[str] = mapped_column(String(32), default="done")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Clip(Base):
+    """Viral clips cut from a master video (myidea.md §5 Module 4)."""
+
+    __tablename__ = "clips"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    user_id: Mapped[str] = mapped_column(String(64), default="local", index=True)
+    master_video_id: Mapped[str] = mapped_column(String(32), index=True)
+    start: Mapped[float] = mapped_column(default=0.0)
+    end: Mapped[float] = mapped_column(default=0.0)
+    s3_url: Mapped[str] = mapped_column(Text, default="")
+    thumb: Mapped[str] = mapped_column(Text, default="")
+    title: Mapped[str] = mapped_column(String(512), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    hashtags: Mapped[str] = mapped_column(Text, default="")  # comma-joined; array in PG later
+    score: Mapped[float] = mapped_column(default=0.0)
+    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
