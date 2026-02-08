@@ -104,3 +104,42 @@ class Clip(Base):
     score: Mapped[float] = mapped_column(default=0.0)
     status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class ScheduledPost(Base):
+    """Publish queue rows (myidea.md §5 Module 6). Never double-post:
+    external_post_id is set once on real success; retries are idempotent."""
+
+    __tablename__ = "scheduled_posts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    user_id: Mapped[str] = mapped_column(String(64), default="local", index=True)
+    clip_id: Mapped[str] = mapped_column(String(32), index=True)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    run_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    external_post_id: Mapped[str] = mapped_column(String(256), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    dry_run: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow,
+                                                 onupdate=datetime.utcnow)
+
+
+class Analytics(Base):
+    """Per-post metric snapshots (myidea.md §5 Module 7). One row per
+    refresh; dashboard aggregates the latest row per scheduled_post."""
+
+    __tablename__ = "analytics"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    scheduled_post_id: Mapped[str] = mapped_column(String(32), index=True)
+    clip_id: Mapped[str] = mapped_column(String(32), index=True)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    likes: Mapped[int] = mapped_column(Integer, default=0)
+    comments: Mapped[int] = mapped_column(Integer, default=0)
+    shares: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str] = mapped_column(String(256), default="")
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
