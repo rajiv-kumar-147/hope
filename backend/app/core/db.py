@@ -62,3 +62,12 @@ def get_session_factory():
             engine, class_=AsyncSession, expire_on_commit=False
         )
     return _SessionFactory
+
+
+async def init_db() -> None:
+    # Import models so they register on Base.metadata before create_all.
+    from app.infrastructure import db_models  # noqa: F401
+
+    engine = get_engine()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
