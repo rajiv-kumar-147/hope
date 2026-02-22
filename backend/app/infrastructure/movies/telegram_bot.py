@@ -56,3 +56,35 @@ class BotApiClient:
                             except Exception:
                                 pass
         return dest
+
+    async def send_message(self, chat_id: str, text: str) -> dict:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.post(f"{self.base}/sendMessage", json={"chat_id": chat_id, "text": text})
+            r.raise_for_status()
+            return r.json()
+
+    async def send_video(self, chat_id: str, file_path: str, caption: str = "") -> int:
+        """Upload a video file to a chat/channel. Returns message_id.
+
+        Docs: https://core.telegram.org/bots/api#sendvideo
+        Bot upload limit ~50MB; caption limit 1024 chars.
+        """
+        async with httpx.AsyncClient(timeout=120) as c:
+            with open(file_path, "rb") as f:
+                r = await c.post(
+                    f"{self.base}/sendVideo",
+                    data={"chat_id": chat_id,
+                          "caption": (caption or "")[:1024],
+                          "supports_streaming": "true"},
+                    files={"video": (Path(file_path).name, f, "video/mp4")})
+            r.raise_for_status()
+            data = r.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram sendVideo failed: {data}")
+        return int(data["result"]["message_id"])
+
+
+def build_bot_api() -> BotApiClient:
+    from app.core.config import get_settings
+
+    return BotApiClient(get_settings().TELEGRAM_BOT_TOKEN)
