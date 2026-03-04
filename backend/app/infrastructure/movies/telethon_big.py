@@ -153,3 +153,114 @@ async def fetch_options(bot_username: str, query: str, timeout: int = 25, idle_g
         return FetchResult(options=options, note=note)
     finally:
         await client.disconnect()
+
+
+async def download_option(bot_username: str, option: FriendOption, dest_dir: str, progress_cb=None) -> ChannelFile:
+    """Click/select the option, wait for the file message, download it."""
+    from app.core.config import get_settings
+
+    s = get_settings()
+    client = build_client()
+    await client.connect()
+    try:
+        entity = await client.get_entity(bot_username)
+        before = await client.get_messages(entity, limit=1)
+        after_id = before[0].id if before else 0
+
+        if option.kind == "inline":
+            parts = option.key.split(":", 2)
+            idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else option.row
+            query = parts[2] if len(parts) > 2 else ""
+            inline_results = await client.inline_query(bot_username, query)
+            if idx >= len(inline_results):
+                raise RuntimeError("Inline option expired; please search again.")
+            target_item = inline_results[idx]
+
+            Path(dest_dir).mkdir(parents=True, exist_ok=True)
+            doc = getattr(target_item, "document", None)
+            fname = getattr(target_item, "title", "") or f"movie_{idx}.mp4"
+            if not any(fname.lower().endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".avi")):
+                fname += ".mp4"
+            fname = "".join(c if (c.isalnum() or c in "._-") else "_" for c in fname)
+            dest_file = Path(dest_dir) / fname
+
+            def _inline_cb(done: int, total: int) -> None:
+                if progress_cb and total:
+                    try:
+                        res = progress_cb(done, total)
+                        if asyncio.iscoroutine(res):
+                            asyncio.create_task(res)
+                    except Exception:
+                        pass
+
+            if doc:
+                path = await client.download_media(doc, file=str(dest_file), progress_callback=_inline_cb)
+            else:
+                msg = await target_item.click(entity)
+                path = await msg.download_media(file=str(dest_file), progress_callback=_inline_cb)
+
+            size = Path(str(path)).stat().st_size if path else 0
+            return ChannelFile(
+                message_id=0,
+                file_id="",
+                file_name=Path(str(path)).name if path else fname,
+                mime=getattr(doc, "mime_type", "video/mp4") if doc else "video/mp4",
+                size=size,
+                date=int(time.time()),
+            )
+
+        if option.kind == "button":
+            msgs = await client.get_messages(entity, ids=[option.message_id])
+            msg = msgs[0] if isinstance(msgs, list) else msgs
+            if msg is None:
+                raise RuntimeError("Original bot message expired; search again.")
+            await msg.click(option.row, option.col)
+        elif option.kind == "text":
+            await client.send_message(entity, option.label)
+        # kind == "file": file already in chat, no click needed.
+
+        # Wait for incoming file message.
+        deadline = time.time() + s.FRIEND_FILE_TIMEOUT
+        target = None
+        while time.time() < deadline:
+            msgs = await client.get_messages(entity, min_id=after_id, limit=20)
+            for m in reversed(msgs):
+                f = getattr(m, "file", None)
+                if f and getattr(f, "name", None):
+                    # For button/text flows accept the newest file; for file kind accept same msg.
+                    if option.kind == "file" and m.id != option.message_id:
+                        continue
+                    if option.kind != "file" and m.id <= after_id:
+                        continue
+                    target = m
+                    break
+            if target is not None:
+                break
+            await asyncio.sleep(2.0)
+        if target is None:
+            raise RuntimeError("Bot did not send the file in time.")
+
+        Path(dest_dir).mkdir(parents=True, exist_ok=True)
+        fname = getattr(target.file, "name", None) or f"tg_{target.id}.mp4"
+
+        def _cb(done: int, total: int) -> None:
+            if progress_cb and total:
+                try:
+                    res = progress_cb(done, total)
+                    if asyncio.iscoroutine(res):
+                        asyncio.create_task(res)
+                except Exception:
+                    pass
+
+        path = await target.download_media(file=str(Path(dest_dir) / fname), progress_callback=_cb)
+        size = Path(str(path)).stat().st_size if path else 0
+        return ChannelFile(
+            message_id=target.id,
+            file_id="",
+            file_name=Path(str(path)).name if path else fname,
+            mime=getattr(target.file, "mime_type", "") or "",
+            size=size,
+            date=int(getattr(target, "date", 0).timestamp()) if getattr(target, "date", 0) else 0,
+        )
+    finally:
+        await client.disconnect()
