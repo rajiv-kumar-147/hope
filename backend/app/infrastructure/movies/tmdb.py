@@ -66,3 +66,37 @@ class TmdbAdapter:
                     continue  # one kind failing must not kill the other
         out.sort(key=lambda t: t.score, reverse=True)
         return out[:limit]
+
+    async def search(self, query: str, region: str = "", limit: int = 10) -> list[TrendItem]:
+        if not self.configured or not query.strip():
+            return []
+        region = region or self._region
+        async with httpx.AsyncClient(timeout=12) as c:
+            try:
+                r = await c.get(
+                    f"{BASE}/search/multi",
+                    params={
+                        "api_key": self._key,
+                        "language": self._lang,
+                        "region": region,
+                        "query": query,
+                        "page": 1,
+                    },
+                )
+                r.raise_for_status()
+            except Exception:
+                return []
+            items = []
+            for it in r.json().get("results", [])[:limit]:
+                media = it.get("media_type", "movie")
+                if media not in ("movie", "tv"):
+                    continue
+                items.append(self._map(it, media))
+            return items
+
+
+def build_tmdb() -> TmdbAdapter:
+    from app.core.config import get_settings
+
+    s = get_settings()
+    return TmdbAdapter(s.TMDB_API_KEY, s.TMDB_LANGUAGE, s.TMDB_REGION)
