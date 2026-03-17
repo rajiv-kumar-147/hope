@@ -79,3 +79,53 @@ class YoutubeAdapter:
                 it["id"] = it.get("id", "")
                 out.append(self._map(it))
             return out
+
+    async def search(self, query: str, region: str = "", limit: int = 10) -> list[TrendItem]:
+        if not self.configured or not self._search_enabled or not query.strip():
+            return []
+        region = region or self._region
+        async with httpx.AsyncClient(timeout=12) as c:
+            try:
+                r = await c.get(
+                    f"{BASE}/search",
+                    params={
+                        "key": self._key,
+                        "part": "snippet",
+                        "q": query,
+                        "type": "video",
+                        "regionCode": region,
+                        "maxResults": max(1, min(25, limit)),
+                    },
+                )
+                r.raise_for_status()
+            except Exception:
+                return []
+            out = []
+            for it in r.json().get("items", []):
+                vid = ((it.get("id") or {}).get("videoId")) or ""
+                if not vid:
+                    continue
+                snip = it.get("snippet", {})
+                thumbs = (snip.get("thumbnails") or {}).get("medium", {})
+                out.append(
+                    TrendItem(
+                        id=f"yt-{vid}",
+                        source="youtube",
+                        kind="video",
+                        title=snip.get("title", "Untitled"),
+                        overview=snip.get("description", "")[:500],
+                        poster=thumbs.get("url", ""),
+                        year=str(snip.get("publishedAt", ""))[:4],
+                        url=f"https://www.youtube.com/watch?v={vid}",
+                        score=50,
+                        raw={"youtube_id": vid},
+                    )
+                )
+            return out
+
+
+def build_youtube() -> YoutubeAdapter:
+    from app.core.config import get_settings
+
+    s = get_settings()
+    return YoutubeAdapter(s.YOUTUBE_API_KEY, s.YOUTUBE_REGION, s.YT_SEARCH_ENABLED)
