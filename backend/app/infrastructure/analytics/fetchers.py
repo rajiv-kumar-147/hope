@@ -67,3 +67,48 @@ async def fetch_facebook(object_id: str, token: str = "") -> dict:
                     "note": ""}
     except Exception as exc:
         return _zeros(f"facebook fetch failed: {str(exc)[:150]}")
+
+
+async def fetch_instagram(media_id: str, token: str = "") -> dict:
+    if not token:
+        return _zeros("instagram not configured (INSTAGRAM_ACCESS_TOKEN)")
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(
+                f"https://graph.facebook.com/v26.0/{media_id}",
+                params={"access_token": token,
+                        "fields": "like_count,comments_count,video_views"})
+            r.raise_for_status()
+            d = r.json()
+            return {"views": _to_int(d.get("video_views")),
+                    "likes": _to_int(d.get("like_count")),
+                    "comments": _to_int(d.get("comments_count")),
+                    "shares": 0, "note": ""}
+    except Exception as exc:
+        return _zeros(f"instagram fetch failed: {str(exc)[:150]}")
+
+
+async def fetch_tiktok(_publish_id: str) -> dict:
+    return _zeros("tiktok has no stats API for inbox uploads")
+
+
+async def fetch_telegram(_message_id: str) -> dict:
+    return _zeros("telegram Bot API exposes no post view counts")
+
+
+async def fetch_for_post(platform: str, external_id: str, settings) -> dict:
+    """Dispatch by platform. dry_run/inbox ids -> zeros + note."""
+    if not external_id or external_id == "dry_run":
+        return _zeros("dry_run post has no platform stats")
+    if platform == "youtube":
+        return await fetch_youtube(external_id, settings.YOUTUBE_API_KEY,
+                                   settings.YOUTUBE_ACCESS_TOKEN)
+    if platform == "facebook":
+        return await fetch_facebook(external_id, settings.FACEBOOK_PAGE_TOKEN)
+    if platform == "instagram":
+        return await fetch_instagram(external_id, settings.INSTAGRAM_ACCESS_TOKEN)
+    if platform == "tiktok":
+        return await fetch_tiktok(external_id)
+    if platform == "telegram":
+        return await fetch_telegram(external_id)
+    return _zeros(f"unknown platform: {platform}")
