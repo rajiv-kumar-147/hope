@@ -51,3 +51,42 @@ def template_enhance(raw: str, trend_context: str = "", style: str = "Cinematic"
         "viral_keywords": keywords_of(raw, trend_context),
         "provider": "template",
     }
+
+
+class EnhanceFactory:
+    def __init__(self, gemini: GeminiAdapter | None = None, groq: GroqAdapter | None = None) -> None:
+        self._gemini = gemini or GeminiAdapter()
+        self._groq = groq or GroqAdapter()
+
+    async def enhance(self, raw: str, trend_context: str = "", style: str = "Cinematic") -> dict:
+        if not (raw or "").strip():
+            raise ValueError("raw prompt is empty")
+        last_err = ""
+        for adapter in (self._gemini, self._groq):
+            try:
+                got = await adapter.enhance(raw, trend_context, style)
+                text = got["enhanced"]
+                return {
+                    "enhanced": text,
+                    "shot_list": [
+                        "0-3s HOOK: bold title over action",
+                        "3-7s ESTABLISH: subject in motion",
+                        "7s-end PAYOFF + loop hook",
+                    ],
+                    "viral_keywords": keywords_of(raw, trend_context, text),
+                    "provider": got["provider"],
+                }
+            except Exception as exc:  # 429/quota/no-key -> try next
+                last_err = str(exc)[:200]
+                continue
+        out = template_enhance(raw, trend_context, style)
+        if last_err:
+            out["fallback_reason"] = last_err[:200]
+        return out
+
+
+def build_enhancer() -> EnhanceFactory:
+    from app.infrastructure.llm.gemini_free import build_gemini
+    from app.infrastructure.llm.groq_free import build_groq
+
+    return EnhanceFactory(build_gemini(), build_groq())
