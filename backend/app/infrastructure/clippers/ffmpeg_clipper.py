@@ -85,3 +85,80 @@ async def resolve_source_to_file(s3_url: str, local_dir: str) -> str:
                         f.write(chunk)
         return dest
     raise RuntimeError("unsupported master video url")
+
+
+def cut_clip(src: str, start: float, length: float, dest: str, ratio: str = "9:16") -> dict:
+    """Cut clip with aspect ratio (16:9, 9:16, 1:1). Returns {"real": bool}."""
+    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+    if ratio == "16:9":
+        scale_filter = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,format=yuv420p"
+    elif ratio == "1:1":
+        scale_filter = "scale=720:720:force_original_aspect_ratio=increase,crop=720:720,format=yuv420p"
+    else:
+        scale_filter = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,format=yuv420p"
+
+    ff = get_ffmpeg_bin()
+    if ff:
+        try:
+            subprocess.run(
+                [ff, "-y", "-ss", str(max(0.0, start)), "-t", str(length),
+                 "-i", src, "-vf", scale_filter,
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                 "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", dest],
+                capture_output=True, timeout=180, check=True)
+            if Path(dest).stat().st_size > 1024:
+                return {"real": True, "renderer": "ffmpeg"}
+        except Exception:
+            pass
+    try:  # honest stub: copy source so downstream publish flow still works
+        shutil.copyfile(src, dest)
+        return {"real": False, "renderer": "stub_no_ffmpeg"}
+    except Exception as exc:
+        raise RuntimeError(f"clip cut failed: {exc}") from exc
+
+
+def grab_thumbnail(src: str, at: float, dest: str, overlay_text: str = "", ratio: str = "9:16", style: str = "yellow_outline") -> str | None:
+    ff = get_ffmpeg_bin()
+    if not ff:
+        return None
+    try:
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        if ratio == "16:9":
+            scale_filter = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720"
+            font_size = 54
+            y_pos = "h-text_h-80"
+        elif ratio == "1:1":
+            scale_filter = "scale=720:720:force_original_aspect_ratio=increase,crop=720:720"
+            font_size = 46
+            y_pos = "h-text_h-60"
+        else:
+            scale_filter = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
+            font_size = 48
+            y_pos = "(h*0.35)"
+
+        vf = scale_filter
+        if overlay_text:
+            clean_text = "".join(c for c in overlay_text if c.isalnum() or c in " !?.,-_'#").strip()[:65]
+            safe_text = clean_text.replace("'", "\\'").replace(":", "\\:")
+            if safe_text:
+                if style == "red_badge":
+                    vf += f",drawtext=text='{safe_text}':fontcolor=white:fontsize={font_size}:x=(w-text_w)/2:y={y_pos}:borderw=4:bordercolor=black:box=1:boxcolor=red@0.85:boxborderw=14"
+                elif style == "white_shadow":
+                    vf += f",drawtext=text='{safe_text}':fontcolor=white:fontsize={font_size}:x=(w-text_w)/2:y={y_pos}:borderw=5:bordercolor=black:box=1:boxcolor=black@0.65:boxborderw=12"
+                else:  # High-CTR electric yellow with black outline and dark box
+                    vf += f",drawtext=text='{safe_text}':fontcolor=yellow:fontsize={font_size}:x=(w-text_w)/2:y={y_pos}:borderw=5:bordercolor=black:box=1:boxcolor=black@0.65:boxborderw=12"
+
+        subprocess.run(
+            [ff, "-y", "-ss", str(max(0.0, at)), "-i", src,
+             "-frames:v", "1", "-vf", vf, dest],
+            capture_output=True, timeout=30, check=True)
+        return dest if Path(dest).stat().st_size > 512 else None
+    except Exception:
+        try:
+            subprocess.run(
+                [ff, "-y", "-ss", str(max(0.0, at)), "-i", src,
+                 "-frames:v", "1", "-vf", "scale=720:-2", dest],
+                capture_output=True, timeout=30, check=True)
+            return dest if Path(dest).stat().st_size > 512 else None
+        except Exception:
+            return None
