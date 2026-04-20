@@ -49,3 +49,36 @@ class SceneDetectStrategy:
             w.score = 80.0 - i * 2.0
             w.label = f"scene-{i + 1}"
         return picked
+
+
+class AiHighlightStrategy:
+    name = "ai_highlight"
+
+    def __init__(self, enhancer=None) -> None:
+        self._enhancer = enhancer
+
+    async def pick(self, duration: float, clip_len: float, count: int,
+                   context: str = "") -> list[ClipWindow]:
+        wins = _windows(duration, clip_len)
+        n = max(1, min(count, len(wins)))
+        scores: list[float] | None = None
+        if self._enhancer is not None and context:
+            try:
+                got = await self._enhancer.enhance(
+                    f"Score these {len(wins)} {clip_len:.0f}s windows for viral "
+                    f"potential (hook, emotion, punch), reply with {len(wins)} "
+                    f"numbers 0-100 comma-separated. Context: {context[:400]}",
+                    "", "Cinematic")
+                nums = [float(x) for x in
+                        __import__("re").findall(r"\d+(?:\.\d+)?", got["enhanced"])]
+                if len(nums) >= len(wins):
+                    scores = nums[: len(wins)]
+            except Exception:
+                scores = None
+        if scores is None:  # deterministic middle-peak fallback
+            mid = (len(wins) - 1) / 2
+            scores = [max(0.0, 88.0 - abs(i - mid) * 10.0) for i in range(len(wins))]
+        for w, s in zip(wins, scores):
+            w.score = round(max(0.0, min(100.0, s)), 1)
+            w.label = "ai-pick"
+        return sorted(wins, key=lambda w: w.score, reverse=True)[:n]
