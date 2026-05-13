@@ -63,3 +63,71 @@ def template_package(title: str, context: str = "", platform: str = "youtube") -
     return {"title": ptitle, "description": desc, "hashtags": tags[:12],
             "cta": "Follow for daily drops!", "best_post_time": "18:00",
             "provider": "template"}
+
+
+def _parse_llm_json(text: str, platform: str) -> dict:
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text).strip()
+    data = json.loads(text)
+    title = str(data.get("title", ""))[:100] or "Viral clip"
+    desc = str(data.get("description", ""))[:250]
+    tags = _clean_tags(data.get("hashtags", []), platform)
+    if len(tags) < 8:
+        tags = _clean_tags(tags + GENERIC_TAGS, platform)
+    return {"title": title, "description": desc, "hashtags": tags,
+            "cta": str(data.get("cta", ""))[:120],
+            "best_post_time": str(data.get("best_post_time", "18:00"))[:5]}
+
+
+class Packager:
+    def __init__(self, gemini_key: str = "", groq_key: str = "") -> None:
+        self._gemini_key = gemini_key
+        self._groq_key = groq_key
+
+    async def package(self, title: str, context: str = "",
+                      platform: str = "youtube") -> dict:
+        platform = (platform or "youtube").lower()
+        if platform not in PLATFORMS:
+            platform = "youtube"
+        prompt = _INSTRUCTION.format(
+            context=f"{title} | {(context or '')[:400]}", platform=platform)
+        if self._gemini_key:
+            try:
+                async with httpx.AsyncClient(timeout=15) as c:
+                    r = await c.post(
+                        "https://generativelanguage.googleapis.com/v1beta/"
+                        "models/gemini-1.5-flash:generateContent",
+                        params={"key": self._gemini_key},
+                        json={"contents": [{"parts": [{"text": prompt}]}]})
+                    r.raise_for_status()
+                    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                out = _parse_llm_json(text, platform)
+                return {**out, "provider": "gemini"}
+            except Exception:
+                pass
+        if self._groq_key:
+            for model in ("openai/gpt-oss-20b", "llama-3.1-8b-instant", "qwen/qwen3.8-27b"):
+                try:
+                    async with httpx.AsyncClient(timeout=15) as c:
+                        r = await c.post(
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {self._groq_key}"},
+                            json={"model": model,
+                                  "messages": [{"role": "user", "content": prompt}],
+                                  "temperature": 0.7, "max_tokens": 350})
+                        r.raise_for_status()
+                        text = r.json()["choices"][0]["message"]["content"]
+                    out = _parse_llm_json(text, platform)
+                    return {**out, "provider": "groq"}
+                except Exception:
+                    continue
+        return template_package(title, context, platform)
+
+
+def build_packager() -> Packager:
+    from app.core.config import get_settings
+
+    s = get_settings()
+    return Packager(s.GEMINI_API_KEY, s.GROQ_API_KEY)
