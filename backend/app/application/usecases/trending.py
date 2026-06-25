@@ -103,3 +103,25 @@ class SearchTrendingUseCase:
                 return [_from_dict(r.metadata_json) for r in rows if r.metadata_json]
         except Exception:
             return []
+
+
+class SearchCatalogUseCase:
+    """Search across TMDB + YouTube (YouTube gated by quota flag)."""
+
+    def __init__(self, tmdb: TmdbAdapter, youtube: YoutubeAdapter) -> None:
+        self._tmdb = tmdb
+        self._youtube = youtube
+
+    async def execute(self, query: str, region: str = "IN", limit: int = 10) -> list[TrendItem]:
+        if not query.strip():
+            return []
+        tmdb_items, yt_items = [], []
+        try:
+            tmdb_items = await self._tmdb.search(query, region, limit)
+        except Exception:
+            pass
+        try:
+            yt_items = await self._youtube.search(query, region, limit)
+        except Exception:
+            pass
+        return sorted([*tmdb_items, *yt_items], key=lambda t: t.score, reverse=True)[:limit]
