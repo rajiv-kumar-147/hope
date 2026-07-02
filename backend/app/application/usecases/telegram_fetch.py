@@ -130,3 +130,44 @@ class FriendFetchUseCase:
             raise
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+class ChannelFetchUseCase:
+    """Own-channel fast path: Bot API file_id download (<20MB) -> Source."""
+
+    def __init__(self, storage: Storage) -> None:
+        self._storage = storage
+
+    async def fetch(self, db, file_id: str, title: str = "", user_id: str = "local") -> Job:
+        from app.infrastructure.movies.telegram_bot import build_bot_api
+
+        client = build_bot_api()
+        if not client.configured:
+            raise ValueError("TELEGRAM_BOT_TOKEN not configured")
+        job = Job(user_id=user_id, type="channel_fetch", status="running", progress=10,
+                  payload={"file_id": file_id}, checkpoint="downloading")
+        db.add(job)
+        await db.commit()
+        await db.refresh(job)
+        tmpdir = tempfile.mkdtemp(prefix="hope_tg_")
+        dest = str(Path(tmpdir) / f"{uuid.uuid4().hex}.mp4")
+
+        def _cb(pct: int) -> None:
+            job.progress = 10 + int(pct * 0.7)
+
+        try:
+            await client.download_to(file_id, dest, progress_cb=_cb)
+            url = await self._storage.put_file(title or "telegram.mp4", dest, content_type="video/mp4")
+            src = Source(user_id=user_id, type="telegram", title=title or "Telegram video",
+                         metadata_json={"via": "bot_api"}, video_url=url,
+                         telegram_file_id=file_id, thumbnail="", virality_score=0)
+            db.add(src)
+            await db.commit()
+            await _mark(db, job, status="done", progress=100,
+                        result={"source_id": src.id, "video_url": url}, checkpoint="done")
+            return job
+        except Exception as exc:
+            await _mark(db, job, status="failed", error=str(exc)[:2000], checkpoint="download_failed")
+            raise
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
