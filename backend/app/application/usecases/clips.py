@@ -133,3 +133,32 @@ class ClipsUseCase:
         finally:
             if src_file and "hope_clip_src_" in src_file:
                 shutil.rmtree(str(Path(src_file).parent), ignore_errors=True)
+
+    async def list_for_master(self, db, master_video_id: str) -> list[Clip]:
+        rows = (await db.execute(
+            select(Clip).where(Clip.master_video_id == master_video_id)
+            .order_by(Clip.score.desc()))).scalars().all()
+        return list(rows)
+
+    async def get(self, db, clip_id: str) -> Clip | None:
+        return (await db.execute(
+            select(Clip).where(Clip.id == clip_id))).scalars().first()
+
+    async def update(self, db, clip_id: str, **fields) -> Clip:
+        row = await self.get(db, clip_id)
+        if row is None:
+            raise ValueError("clip not found")
+        if "title" in fields and fields["title"] is not None:
+            row.title = str(fields["title"])[:512]
+        if "description" in fields and fields["description"] is not None:
+            row.description = str(fields["description"])[:2000]
+        if "hashtags" in fields and fields["hashtags"] is not None:
+            tags = fields["hashtags"]
+            row.hashtags = ",".join(tags) if isinstance(tags, list) else str(tags)[:500]
+        if "status" in fields and fields["status"] is not None:
+            if str(fields["status"]) not in ("draft", "approved", "published"):
+                raise ValueError("bad status (draft|approved|published)")
+            row.status = str(fields["status"])
+        await db.commit()
+        await db.refresh(row)
+        return row
