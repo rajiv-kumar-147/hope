@@ -90,3 +90,94 @@ class PublishUseCase:
         for p in posts:
             await db.refresh(p)
         return job, posts
+
+    async def process_due(self, db, now: datetime | None = None) -> dict:
+        """Upload due queued posts. Returns {"processed","done","failed"}."""
+        now = now or datetime.utcnow()
+        rows = (await db.execute(
+            select(ScheduledPost).where(
+                ScheduledPost.status == "queued", ScheduledPost.run_at <= now,
+                ScheduledPost.attempts < MAX_ATTEMPTS))).scalars().all()
+        done = failed = 0
+        for post in rows:
+            if post.status != "queued":  # idempotency guard
+                continue
+            if post.external_post_id:  # already posted, never double-post
+                post.status = "done"
+                continue
+            if post.dry_run:
+                post.status = "done"
+                post.external_post_id = "dry_run"
+                post.updated_at = datetime.utcnow()
+                done += 1
+                continue
+            post.attempts += 1
+            try:
+                ext_id = await self._upload_one(db, post)
+                post.status = "done"
+                post.external_post_id = ext_id
+                post.error = ""
+                done += 1
+            except Exception as exc:
+                post.error = str(exc)[:2000]
+                if post.attempts >= MAX_ATTEMPTS:
+                    post.status = "dead"  # dead-letter, needs human look
+                # else stays queued; scheduler backs off via run_at push
+                post.run_at = now + timedelta(minutes=2 ** post.attempts)
+                failed += 1
+            post.updated_at = datetime.utcnow()
+        await db.commit()
+        return {"processed": len(rows), "done": done, "failed": failed}
+
+    async def _upload_one(self, db, post: ScheduledPost) -> str:
+        clip = (await db.execute(
+            select(Clip).where(Clip.id == post.clip_id))).scalars().first()
+        if clip is None:
+            raise RuntimeError("clip deleted; cancelling post")
+        uploader = pub_factory.create(post.platform)
+        payload = ClipPayload(
+            clip_id=clip.id, title=clip.title, description=clip.description or "",
+            hashtags=[t for t in (clip.hashtags or "").split(",") if t],
+            video_url=clip.s3_url)
+        file_path = await self._resolve_file(clip.s3_url)
+        return await uploader.publish(payload, file_path)
+
+    async def _resolve_file(self, s3_url: str) -> str:
+        from pathlib import Path
+
+        if (s3_url or "").startswith("/media/"):
+            cand = str(Path(str(self._storage.local_dir))
+                       / s3_url.split("/media/", 1)[1])
+            if Path(cand).is_file():
+                return cand
+            raise RuntimeError("clip file missing from local storage")
+        if (s3_url or "").startswith("http"):
+            from app.infrastructure.clippers import ffmpeg_clipper
+
+            return await ffmpeg_clipper.resolve_source_to_file(
+                s3_url, str(self._storage.local_dir))
+        raise RuntimeError("unsupported clip url")
+
+    async def list_posts(self, db, clip_id: str = "", status: str = "") -> list[ScheduledPost]:
+        q = select(ScheduledPost).order_by(ScheduledPost.created_at.desc())
+        if clip_id:
+            q = q.where(ScheduledPost.clip_id == clip_id)
+        if status:
+            q = q.where(ScheduledPost.status == status)
+        return list((await db.execute(q)).scalars().all())
+
+    async def get(self, db, post_id: str) -> ScheduledPost | None:
+        return (await db.execute(
+            select(ScheduledPost).where(ScheduledPost.id == post_id))).scalars().first()
+
+    async def cancel(self, db, post_id: str) -> ScheduledPost:
+        post = await self.get(db, post_id)
+        if post is None:
+            raise ValueError("post not found")
+        if post.status != "queued":
+            raise ValueError(f"cannot cancel post with status {post.status}")
+        post.status = "cancelled"
+        post.updated_at = datetime.utcnow()
+        await db.commit()
+        await db.refresh(post)
+        return post
