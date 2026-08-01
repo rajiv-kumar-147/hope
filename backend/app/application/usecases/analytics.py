@@ -73,3 +73,43 @@ class AnalyticsUseCase:
                 failed += 1
         await db.commit()
         return {"refreshed": len(rows), "ok": ok, "failed": failed}
+
+    async def summary(self, db, clip_id: str = "") -> dict:
+        """Dashboard: totals + best clip/platform/hour from latest snapshot/post."""
+        q = select(Analytics).order_by(Analytics.fetched_at.desc())
+        if clip_id:
+            q = q.where(Analytics.clip_id == clip_id)
+        snaps = list((await db.execute(q.limit(2000))).scalars().all())
+        latest: dict[str, Analytics] = {}
+        for s in snaps:  # rows are newest-first; keep first per post
+            latest.setdefault(s.scheduled_post_id, s)
+        totals = {"views": 0, "likes": 0, "comments": 0, "shares": 0,
+                  "posts": len(latest)}
+        by_clip: dict[str, int] = defaultdict(int)
+        by_platform: dict[str, int] = defaultdict(int)
+        by_hour: dict[int, int] = defaultdict(int)
+        for s in latest.values():
+            totals["views"] += s.views
+            totals["likes"] += s.likes
+            totals["comments"] += s.comments
+            totals["shares"] += s.shares
+            by_clip[s.clip_id] += s.views
+            by_platform[s.platform] += s.views
+        if not clip_id:
+            posts = (await db.execute(
+                select(ScheduledPost).where(
+                    ScheduledPost.status == "done").limit(2000))).scalars().all()
+            for p in posts:
+                try:
+                    by_hour[p.run_at.hour] += 1
+                except Exception:
+                    pass
+        best_clip = max(by_clip, key=by_clip.get) if by_clip else ""
+        best_platform = max(by_platform, key=by_platform.get) if by_platform else ""
+        best_hour = max(by_hour, key=by_hour.get) if by_hour else None
+        return {"totals": totals,
+                "best_clip_id": best_clip,
+                "best_platform": best_platform,
+                "best_post_hour": best_hour,
+                "best_post_time": f"{best_hour:02d}:00" if best_hour is not None else "",
+                "snapshots": [row_out(s) for s in latest.values()]}
