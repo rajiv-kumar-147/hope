@@ -47,3 +47,39 @@ def get_friend_uc() -> FriendFetchUseCase:
 
 def get_channel_uc() -> ChannelFetchUseCase:
     return ChannelFetchUseCase(build_storage())
+
+
+def get_prompts_uc() -> PromptsUseCase:
+    return PromptsUseCase(build_enhancer())
+
+
+def get_videos_uc() -> VideosUseCase:
+    return VideosUseCase(build_storage(), build_video_factory())
+
+
+def get_clips_uc() -> ClipsUseCase:
+    from app.infrastructure.clippers.factory import build_clipper_factory
+
+    return ClipsUseCase(build_storage(), build_clipper_factory())
+
+
+def get_packaging_uc() -> PackagingUseCase:
+    from app.infrastructure.packaging.packager import build_packager
+
+    return PackagingUseCase(build_packager())
+
+
+def get_publish_uc() -> PublishUseCase:
+    return PublishUseCase(build_storage())
+
+
+def get_analytics_uc() -> AnalyticsUseCase:
+    return AnalyticsUseCase()
+
+
+def ok(data) -> dict:
+    return {"success": True, "data": data, "error": None}
+
+
+def fail(code: str, message: str) -> dict:
+    return {"success": False, "data": None, "error": {"code": code, "message": message}}
