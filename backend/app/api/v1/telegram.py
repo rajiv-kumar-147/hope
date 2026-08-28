@@ -56,3 +56,14 @@ async def friend_select(body: FriendSelectIn, db: AsyncSession = Depends(get_db)
         return ok(_job_out(job))
     except Exception as exc:
         return fail("friend_select_failed", str(exc)[:1000])
+
+
+@router.post("/telegram/channel/fetch")
+async def channel_fetch(body: ChannelFetchIn, db: AsyncSession = Depends(get_db),
+                        uc=Depends(get_channel_uc)):
+    try:
+        s = get_settings()
+        job = await uc.fetch(db, body.file_id, body.title, s.DEFAULT_USER_ID)
+        return ok(_job_out(job))
+    except Exception as exc:
+        return fail("channel_fetch_failed", str(exc)[:1000])
