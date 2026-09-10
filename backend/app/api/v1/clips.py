@@ -76,3 +76,13 @@ async def get_clip(clip_id: str, db: AsyncSession = Depends(get_db),
         return ok(clip_out(row))
     except Exception as exc:
         return fail("clip_failed", str(exc)[:500])
+
+
+@router.put("/clips/{clip_id}")
+async def update_clip(clip_id: str, body: UpdateIn, db: AsyncSession = Depends(get_db),
+                      uc=Depends(get_clips_uc)):
+    try:
+        row = await uc.update(db, clip_id, **body.model_dump(exclude_unset=True))
+        return ok(clip_out(row))
+    except Exception as exc:
+        return fail("clip_update_failed", str(exc)[:500])
