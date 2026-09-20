@@ -49,3 +49,25 @@ async def list_posts(clip_id: str = Query(default=""),
         return ok({"count": len(rows), "items": [post_out(r) for r in rows]})
     except Exception as exc:
         return fail("posts_failed", str(exc)[:500])
+
+
+@router.get("/posts/{post_id}")
+async def get_post(post_id: str, db: AsyncSession = Depends(get_db),
+                   uc=Depends(get_publish_uc)):
+    try:
+        row = await uc.get(db, post_id)
+        if row is None:
+            return fail("not_found", "post not found")
+        return ok(post_out(row))
+    except Exception as exc:
+        return fail("post_failed", str(exc)[:500])
+
+
+@router.delete("/posts/{post_id}")
+async def cancel_post(post_id: str, db: AsyncSession = Depends(get_db),
+                      uc=Depends(get_publish_uc)):
+    try:
+        row = await uc.cancel(db, post_id)
+        return ok(post_out(row))
+    except Exception as exc:
+        return fail("cancel_failed", str(exc)[:500])
