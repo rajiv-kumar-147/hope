@@ -50,3 +50,57 @@ async def resume_stale_jobs() -> str:
             return f"resumed {len(rows)}"
     except Exception as exc:
         return f"stale_error={str(exc)[:200]}"
+
+
+def _resume_stale_jobs() -> str:
+    import asyncio
+    try:
+        return asyncio.run(resume_stale_jobs())
+    except RuntimeError:
+        return "skipped_in_loop"
+
+
+async def poll_due_posts() -> str:
+    try:
+        out = await process_due_posts()
+        return f"posts={out}"
+    except Exception as exc:
+        return f"posts_error={str(exc)[:200]}"
+
+
+def _poll_due_posts() -> str:
+    import asyncio
+    try:
+        return asyncio.run(poll_due_posts())
+    except RuntimeError:
+        return "skipped_in_loop"
+
+
+async def poll_analytics() -> str:
+    try:
+        out = await refresh_analytics()
+        return f"analytics={out}"
+    except Exception as exc:
+        return f"analytics_error={str(exc)[:200]}"
+
+
+def _poll_analytics() -> str:
+    import asyncio
+    try:
+        return asyncio.run(poll_analytics())
+    except RuntimeError:
+        return "skipped_in_loop"
+
+
+def start_scheduler():
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    sched = AsyncIOScheduler()
+    sched.add_job(resume_stale_jobs, "interval", minutes=5, id="resume-stale",
+                  replace_existing=True, max_instances=2, misfire_grace_time=120)
+    sched.add_job(poll_due_posts, "interval", minutes=1, id="publish-due",
+                  replace_existing=True, max_instances=2, misfire_grace_time=60)
+    sched.add_job(poll_analytics, "interval", minutes=30, id="analytics-refresh",
+                  replace_existing=True, max_instances=2, misfire_grace_time=300)
+    sched.start()
+    return sched
