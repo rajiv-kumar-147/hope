@@ -58,3 +58,30 @@ def test_enhance_template_fallback_no_keys(client):
 def test_enhance_empty_rejected(client):
     r = client.post("/api/prompts/enhance", json={"raw": "", "style": "Cinematic"})
     assert r.json()["success"] is False
+
+
+def test_generate_video_end_to_end(client):
+    pr = client.post("/api/prompts/enhance", json={
+        "raw": "sci-fi city flyover at dusk", "style": "Cinematic"}).json()
+    pid = pr["data"]["prompt"]["id"]
+    g = client.post("/api/videos/generate", json={
+        "prompt_id": pid, "provider": "auto", "duration": 5, "ratio": "9:16"})
+    assert g.status_code == 200
+    job = g.json()
+    assert job["success"] is True
+    assert job["data"]["status"] == "done"
+    vid = job["data"]["result"]["master_video_id"]
+    v_url = job["data"]["result"]["video_url"]
+    assert v_url.startswith("/media/") or v_url.startswith("http")
+    got = client.get(f"/api/videos/{vid}")
+    assert got.json()["success"] is True
+    assert got.json()["data"]["prompt_id"] == pid
+
+
+def test_generate_bad_prompt(client):
+    r = client.post("/api/videos/generate", json={"prompt_id": "0" * 32})
+    assert r.json()["success"] is False
+
+
+def test_video_404(client):
+    assert client.get("/api/videos/" + "0" * 32).json()["success"] is False
