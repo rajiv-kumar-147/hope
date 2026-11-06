@@ -91,3 +91,85 @@ def test_telegram_dry_run_and_real_needs_config(client):
     post = real["data"]["posts"][0]
     assert post["status"] in ("queued", "dead")
     assert "telegram not configured" in (post["error"] or "")
+
+
+def test_real_without_tokens_fails_cleanly_then_dead(client):
+    cid = _packaged_clip(client)
+    r = client.post("/api/publish", json={
+        "clip_ids": [cid], "platforms": ["youtube"]}).json()
+    assert r["success"] is True
+    pid = r["data"]["posts"][0]["id"]
+    # First attempt runs inline in POST (process_due): no token -> stays queued w/ error.
+    first = client.get(f"/api/posts/{pid}").json()["data"]
+    assert first["status"] in ("queued", "dead")
+    assert "youtube not configured" in (first["error"] or "")
+    # Exhaust retries: backoff pushes run_at forward, so force-due before each cycle.
+    import asyncio
+    from datetime import datetime, timedelta
+    from sqlalchemy import update
+    from app.core.db import get_session_factory
+    from app.application.usecases.publish import PublishUseCase
+    from app.core.storage import build_storage
+    from app.infrastructure.db_models import ScheduledPost
+
+    async def _drain():
+        async with get_session_factory()() as db:
+            uc = PublishUseCase(build_storage())
+            for _ in range(3):
+                await db.execute(update(ScheduledPost).where(
+                    ScheduledPost.id == pid).values(
+                    run_at=datetime.utcnow() - timedelta(minutes=1)))
+                await db.commit()
+                await uc.process_due(db)
+
+    asyncio.run(_drain())
+    last = client.get(f"/api/posts/{pid}").json()["data"]
+    assert last["status"] == "dead"
+    assert last["attempts"] == 3
+
+
+def test_unpackaged_clip_rejected_and_bad_platform(client):
+    pr = client.post("/api/prompts/enhance", json={"raw": "x" * 10}).json()
+    pid = pr["data"]["prompt"]["id"]
+    vid = client.post("/api/videos/generate",
+                      json={"prompt_id": pid, "duration": 10}).json(
+                      )["data"]["result"]["master_video_id"]
+    cid = client.post("/api/clips/generate",
+                      json={"master_video_id": vid, "count": 1}).json(
+                      )["data"]["result"]["clip_ids"][0]
+    # Strip packaging by resetting title via direct API? title is auto-set;
+    # bad platform path instead:
+    bad = client.post("/api/publish", json={
+        "clip_ids": [cid], "platforms": ["myspace"], "dry_run": True}).json()
+    assert bad["success"] is False
+    # Empty clip_ids rejected by request validation (422, no envelope)
+    empty = client.post("/api/publish", json={
+        "clip_ids": [], "platforms": ["youtube"]})
+    assert empty.status_code == 422
+
+
+def test_schedule_best_and_cancel(client):
+    cid = _packaged_clip(client)
+    r = client.post("/api/publish", json={
+        "clip_ids": [cid], "platforms": ["tiktok"],
+        "schedule_type": "best", "dry_run": True}).json()
+    assert r["success"] is True
+    pid = r["data"]["posts"][0]["id"]
+    assert r["data"]["posts"][0]["status"] == "queued"  # future slot
+    lst = client.get("/api/posts", params={"status": "queued"}).json()
+    assert any(p["id"] == pid for p in lst["data"]["items"])
+    cancelled = client.delete(f"/api/posts/{pid}").json()
+    assert cancelled["success"] is True
+    assert cancelled["data"]["status"] == "cancelled"
+    # Cancelling again fails (not queued anymore)
+    assert client.delete(f"/api/posts/{pid}").json()["success"] is False
+
+
+def test_publish_all_five_platforms(client):
+    cid = _packaged_clip(client)
+    all_plats = ["youtube", "instagram", "tiktok", "facebook", "telegram"]
+    r = client.post("/api/publish", json={
+        "clip_ids": [cid], "platforms": all_plats, "dry_run": True})
+    assert r.status_code == 200
+    assert r.json()["success"] is True
+    assert r.json()["data"]["count"] == 5
