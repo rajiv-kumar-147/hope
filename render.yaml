@@ -1,0 +1,97 @@
+# Render Blueprint — 100% FREE Tier Configuration for Hope
+# Docs: https://render.com/docs/blueprint-spec
+
+services:
+  - type: web
+    name: hope
+    runtime: docker
+    plan: free
+    region: frankfurt # Closest to Telegram European datacenters for fast downloads
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: APP_NAME
+        value: Hope
+      - key: ENV
+        value: prod
+      - key: SECRET_KEY
+        generateValue: true
+      - key: SKIP_SCHEDULER
+        value: "false"
+      - key: DEFAULT_USER_ID
+        value: local
+
+      # --- Database (Neon Postgres Free Tier: 512MB) ---
+      - key: DATABASE_URL
+        sync: false
+
+      # --- Cache (Upstash Redis Free Tier: 256MB / 10k cmds/day) ---
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+
+      # --- Cloud Storage (Supabase S3 1GB / Cloudflare R2 10GB Free) ---
+      - key: R2_ENDPOINT
+        sync: false
+      - key: R2_ACCESS_KEY
+        sync: false
+      - key: R2_SECRET_KEY
+        sync: false
+      - key: R2_BUCKET
+        value: hope
+      - key: R2_PUBLIC_BASE_URL
+        sync: false
+
+      # --- AI LLM (Groq / Gemini Free Tier) ---
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+
+      # --- Trending APIs (TMDB / YouTube Free Tier) ---
+      - key: TMDB_API_KEY
+        sync: false
+      - key: TMDB_REGION
+        value: IN
+      - key: TMDB_LANGUAGE
+        value: en-US
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: YOUTUBE_REGION
+        value: IN
+      - key: YT_SEARCH_ENABLED
+        value: "true"
+
+      # --- Telegram Integration (Bot API + User Session MTProto) ---
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: TELEGRAM_SESSION_STRING
+        sync: false
+      - key: FRIEND_BOT_USERNAME
+        value: "@MVHuntbot"
+      - key: FRIEND_REPLY_TIMEOUT
+        value: "25"
+      - key: FRIEND_FILE_TIMEOUT
+        value: "180"
+      - key: FRIEND_IDLE_GAP
+        value: "6"
+
+      # --- Social Media Publishers (Optional: leave empty if not publishing yet) ---
+      - key: FACEBOOK_PAGE_ID
+        sync: false
+      - key: FACEBOOK_PAGE_TOKEN
+        sync: false
+      - key: INSTAGRAM_USER_ID
+        sync: false
+      - key: INSTAGRAM_ACCESS_TOKEN
+        sync: false
+      - key: YOUTUBE_ACCESS_TOKEN
+        sync: false
+      - key: TIKTOK_ACCESS_TOKEN
+        sync: false
