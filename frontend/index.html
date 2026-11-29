@@ -58,3 +58,66 @@ pre{background:#0b0e14;border:1px solid #232c44;border-radius:8px;padding:10px;o
 <div class="row">
 <input id="c_th_text" placeholder="High-CTR Thumbnail text (e.g. PART 1 • UNBELIEVABLE 😱 / DO NOT MISS THIS)">
 <button onclick="genClips()">Generate clips</button>
+</div>
+<div class="row" style="gap:6px;flex-wrap:wrap">
+<span class="muted" style="align-self:center;font-size:12px">Viral Hooks:</span>
+<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='🔥 WAIT FOR THE END!'">🔥 WAIT FOR THE END!</button>
+<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='😱 HE REGRETTED THIS IMMEDIATELY'">😱 HE REGRETTED THIS</button>
+<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='💀 DO NOT WATCH ALONE...'">💀 DO NOT WATCH ALONE</button>
+<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='🤯 THE PLOT TWIST AT THE END'">🤯 THE PLOT TWIST</button>
+<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='🎬 PART 1 • FULL STORY'">🎬 PART 1 • FULL STORY</button>
+</div>
+<div id="ccards" class="cards"></div>
+<div class="row"><input id="pkg_cid" placeholder="clip_id"><select id="pkg_plat" style="max-width:140px"><option>youtube</option><option>instagram</option><option>tiktok</option><option>facebook</option><option>telegram</option></select><button onclick="pkg()">Package</button></div>
+<pre id="pkg_out">—</pre></section>
+
+<section><h2>6 · Publish</h2>
+<div class="row"><input id="pub_cids" placeholder="clip_id,clip_id…"><select id="pub_type" style="max-width:110px"><option>now</option><option>best</option><option>custom</option></select><input id="pub_at" placeholder="ISO run_at (custom)"><label class="muted"><input type="checkbox" id="pub_dry" checked style="min-width:0"> dry_run</label><button onclick="publish()">Publish</button></div>
+<div class="row" id="plats"></div>
+<div class="row"><button class="ghost" onclick="listPosts()">Refresh posts</button></div>
+<pre id="pub_out">—</pre></section>
+
+<section><h2>7 · Analytics</h2>
+<div class="row"><button onclick="summary()">Dashboard summary</button><input id="a_pid" placeholder="post_id"><button class="ghost" onclick="refreshPost()">Refresh post</button></div>
+<pre id="a_out">—</pre></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const api=()=>($("api").value||"").replace(/\/+$/,"")||location.origin;
+function save() {try{localStorage.setItem("hope_api",$("api").value)}catch(e){}}
+try{$("api").value=localStorage.getItem("hope_api")||location.origin}catch(e){}
+$("api").addEventListener("change",save);
+["youtube","instagram","tiktok","facebook","telegram"].forEach(p=>{const l=document.createElement("label");l.className="muted";l.innerHTML=`<input type="checkbox" value="${p}" ${p==="youtube"?"checked":""} style="min-width:0"> ${p}`;$("plats").appendChild(l)});
+async function call(path,opts){const r=await fetch(api()+path,opts);return r.json()}
+function show(id,j){$(id).textContent=typeof j==="string"?j:JSON.stringify(j,null,1).slice(0,4000)}
+async function health(){try{const j=await call("/healthz");$("hb").textContent=j.publishers?Object.entries(j.publishers).filter(([k,v])=>v).map(([k])=>k).join(",")||"no publishers":"ok";$("hb").className="pill ok"}catch(e){$("hb").textContent="down";$("hb").className="pill bad"}}
+let lastTrend=[];
+function card(t){return `<div class="card">${t.poster?`<img src="${t.poster}" loading="lazy">`:""}<b>${t.title||"?"}</b><div class="muted">${t.source||""} · ${t.year||""} · score ${t.score??""}</div><div class="row"><button onclick="useTrend('${t.id}')">AI version</button><button class="ghost" onclick="tgQuickById('${t.id}')">Telegram</button></div></div>`}
+function renderCards(el,items){$(el).innerHTML=items.map(card).join("")||'<span class="muted">no items (add API keys?)</span>'}
+async function trending(){const j=await call(`/api/trending?region=${$("t_region").value}&limit=${$("t_limit").value}`);lastTrend=j.data?.items||[];renderCards("tcards",lastTrend)}
+async function search(){const j=await call(`/api/search?q=${encodeURIComponent($("t_q").value)}`);lastTrend=j.data?.items||[];renderCards("tcards",lastTrend)}
+function useTrend(id){const t=lastTrend.find(x=>x.id===id);if(!t)return;$("p_trend").value=JSON.stringify({id:t.id,title:t.title,overview:t.overview||"",source:t.source});$("p_raw").value=`${t.title} — viral remake`;document.querySelectorAll("section")[2].scrollIntoView()}
+function tgQuick(title){$("tg_q").value=title;tgSearch()}
+function tgQuickById(id){const t=lastTrend.find(x=>x.id===id);if(t)tgQuick(t.title);}
+async function tgSearch(){const j=await call("/api/telegram/friend/search",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:$("tg_q").value,bot:$("tg_bot").value})});show("tg_out",j);const o=j.data?.result?.options||j.data?.options||[];$("tg_opts").innerHTML=o.slice(0,16).map(x=>`<button onclick="tgSelect('${j.data.id}','${x.key}')" style="margin:2px">${x.label.slice(0,50)}</button>`).join("")||'<span class="muted">no options found</span>';tgSearch.job=j.data?.id}
+async function tgSelect(job,key){
+$("tg_out").innerHTML=`<div style="margin:8px 0;padding:12px;background:#151822;border:1px solid #2e3548;border-radius:8px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><span style="font-weight:600;color:#60a5fa">⬇️ Downloading Movie from Telegram...</span><span id="tg_pct_txt" style="font-weight:bold;color:#38bdf8">0%</span></div><div style="background:#222736;border-radius:6px;height:18px;overflow:hidden;position:relative"><div id="tg_bar" style="background:linear-gradient(90deg,#3b82f6,#06b6d4);height:100%;width:0%;transition:width 0.3s ease"></div></div><div id="tg_checkpoint" class="muted" style="font-size:12px;margin-top:6px">Connecting to Telegram session & bot...</div></div>`;
+const pollTimer=setInterval(async()=>{try{const jRes=await call(`/api/jobs/${job}`);if(jRes&&jRes.data){const j=jRes.data;const pct=j.progress||0;const bar=$("tg_bar"),txt=$("tg_pct_txt"),chk=$("tg_checkpoint");if(bar)bar.style.width=Math.min(100,Math.max(0,pct))+"%";if(txt)txt.textContent=pct+"%";if(chk&&j.checkpoint)chk.textContent=j.checkpoint;if(j.status==="done"){clearInterval(pollTimer);if(bar){bar.style.width="100%";bar.style.background="#22c55e";}if(txt)txt.textContent="100%";if(chk)chk.innerHTML=`✅ <b>Downloaded:</b> ${j.result?.file||"Movie"} (${Math.round((j.result?.size||0)/(1024*1024))} MB) — Source ID filled in Section 5!`;if(j.result?.source_id){$("c_mid").value=j.result.source_id;}}else if(j.status==="failed"){clearInterval(pollTimer);if(bar)bar.style.background="#ef4444";if(chk)chk.textContent="❌ Failed: "+(j.error||"Download error");}}}catch(e){}},700);
+try{const res=await call("/api/telegram/friend/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({job_id:job,option_key:key})});if(res.data?.result?.source_id){$("c_mid").value=res.data.result.source_id;}}catch(err){clearInterval(pollTimer);$("tg_out").textContent="Request error: "+err;}}
+async function tgFetch(){show("tg_out",await call("/api/telegram/channel/fetch",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({file_id:$("tg_file").value,title:$("tg_title").value})}))}
+async function fromTrend(){let t={};try{t=JSON.parse($("p_trend").value||"{}")}catch(e){}const j=await call("/api/prompts/from-trend",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({trend:{id:t.id||"",title:t.title||"",overview:t.overview||"",source:t.source||""},style:$("p_style").value,ratio:$("p_ratio").value})});show("p_out",j);if(j.data?.prompt){$("p_id").textContent=j.data.prompt.id;$("v_pid").value=j.data.prompt.id;$("p_raw").value=j.data.suggestion||$("p_raw").value}}
+async function enhance(){const j=await call("/api/prompts/enhance",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({raw:$("p_raw").value,trend_context:$("p_trend").value.slice(0,400),style:$("p_style").value,ratio:$("p_ratio").value})});show("p_out",j);if(j.data?.prompt){$("p_id").textContent=j.data.prompt.id;$("v_pid").value=j.data.prompt.id}}
+async function genVideo(){const j=await call("/api/videos/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt_id:$("v_pid").value,provider:$("v_prov").value,duration:+$("v_dur").value,ratio:$("p_ratio").value})});show("v_out",j);if(j.data?.result?.master_video_id)$("c_mid").value=j.data.result.master_video_id}
+async function genClips(){const len=+$("c_len").value||15;const j=await call("/api/clips/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({master_video_id:$("c_mid").value,count:+$("c_n").value||3,min_len:len,max_len:len,ratio:$("c_ratio").value||"9:16",strategy:$("c_strat").value,thumbnail_text:$("c_th_text").value||""})});const ids=j.data?.result?.clip_ids||[];const l=ids.length?await call(`/api/clips?master_video_id=${$("c_mid").value}`):null;const items=(l?.data?.items)||[];$("ccards").innerHTML=items.map(c=>{const vurl=(c.s3_url||"").startsWith("http")?c.s3_url:api()+c.s3_url;const thurl=c.thumb?((c.thumb.startsWith("http")?c.thumb:api()+c.thumb)):"";return `<div class="card">${thurl?`<div style="position:relative"><img src="${thurl}" style="width:100%;border-radius:6px;margin-bottom:6px" alt="thumbnail"><span style="position:absolute;bottom:12px;left:6px;background:rgba(0,0,0,0.75);color:#ffe600;font-size:10px;font-weight:bold;padding:2px 6px;border-radius:4px">HIGH-CTR THUMBNAIL</span></div>`:""}<b>${c.title}</b><div class="muted">${c.start}s–${c.end}s · score ${c.score}</div><div>${(c.hashtags||[]).map(h=>`<span class="tag">#${h}</span>`).join("")}</div><div class="row"><button onclick="pickClip('${c.id}')">Package</button><a href="${vurl}" target="_blank" class="muted">video</a>${thurl?`<a href="${thurl}" target="_blank" class="muted" style="color:#ffe600">thumb</a>`:""}</div></div>`}).join("");if(!ids.length)show("pkg_out",j)}
+$("c_ratio").addEventListener("change",e=>{$("c_len").value=(e.target.value==="16:9")?600:15});
+function pickClip(id){$("pkg_cid").value=id}
+async function pkg(){show("pkg_out",await call(`/api/clips/${$("pkg_cid").value}/package`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({platform:$("pkg_plat").value})}))}
+function selPlats(){return [...document.querySelectorAll("#plats input:checked")].map(x=>x.value)}
+async function publish(){show("pub_out",await call("/api/publish",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({clip_ids:$("pub_cids").value.split(",").map(s=>s.trim()).filter(Boolean),platforms:selPlats(),schedule_type:$("pub_type").value,run_at:$("pub_at").value,dry_run:$("pub_dry").checked})}))}
+async function listPosts(){show("pub_out",await call("/api/posts"))}
+async function summary(){show("a_out",await call("/api/analytics"))}
+async function refreshPost(){show("a_out",await call("/api/analytics/refresh",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({post_id:$("a_pid").value})}))}
+health();
+</script>
+</body>
+</html>
