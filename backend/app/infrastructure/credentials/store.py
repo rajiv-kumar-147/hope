@@ -29,6 +29,8 @@ _INACTIVE = {"invalid", "revoked", "expired", "disabled", "false", "0",
              "dead", "blocked", "banned", "unhealthy", "error", "failed"}
 
 _PROVIDER_ALIASES = {
+    "nvidia": {"nvidia", "nim", "nvidiaintegrate", "catalognvidia"},
+    "nova": {"nova", "novaai", "amazonnova", "catalognova"},
     "groq": {"groq", "groqai", "groqcloud"},
     "gemini": {"gemini", "googleai", "google"},
     "cohere": {"cohere"},

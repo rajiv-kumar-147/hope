@@ -230,6 +230,7 @@ Additional facts:
 | `470` | TikTok | `480` | GcpHmac |
 | `490` | GitHubToken | `500` | ServerCredential |
 | `600` | Mapbox | `610` | WeatherApi |
+| `777934` | NVIDIA NIM (CatalogNvidia) | `962735` | Amazon Nova (CatalogNova) |
 
 ### Valid keys by provider (live)
 
@@ -253,7 +254,9 @@ Relevant to Hope's image/video/voice/LLM pipeline:
 | Groq | 250 | 1 |
 | OpenRouter | 270 | 1 |
 | Upstage | 400 | 1 |
-| **Relevant subtotal** | | **637** |
+| NVIDIA NIM | 777934 | 171 |
+| Amazon Nova | 962735 | 1 |
+| **Relevant subtotal** | | **809** |
 
 Other valid keys not used by Hope's media pipeline:
 
@@ -310,6 +313,8 @@ Exact endpoints used by the scanner / Python verifier:
 | WeatherAPI | `GET https://api.weatherapi.com/v1/current.json` | `?key=` |
 | Groq | `GET https://api.groq.com/openai/v1/models` | `Authorization: Bearer` |
 | Cerebras | `GET https://api.cerebras.ai/v1/models` | `Authorization: Bearer` |
+| NVIDIA NIM | `POST https://integrate.api.nvidia.com/v1/chat/completions` (`qwen/qwen4-35b-a3b`) — `/v1/models` is public | `Authorization: Bearer` |
+| Amazon Nova | `POST https://api.nova.amazon.com/v1/chat/completions` (`nova-2-lite-v1`) | `Authorization: Bearer` |
 
 Notes:
 
@@ -324,6 +329,9 @@ Notes:
 ## 10. What Hope should do with this database
 
 1. Read only rows with `Status = 1` (and optionally `Status = 7` for free-only operations).
+   Hope's `runtime._provider_map` merges `777934 -> nvidia` and `962735 -> nova`
+   under any `CREDENTIALS_PROVIDER_MAP` from `.env`; string labels
+   `catalogNvidia` / `catalogNova` also normalize to `nvidia` / `nova`.
 2. Filter to the provider codes Hope actually supports before counting keys.
 3. Keep a local validation snapshot (JSON/SQLite) rather than writing back to `APIKeys`.
 4. Re-validate in bounded batches, ordered by `LastCheckedUTC`, with per-provider concurrency.

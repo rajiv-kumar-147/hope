@@ -15,13 +15,21 @@ _pool: CredentialPool | None = None
 _validator: CredentialValidator | None = None
 
 
+# ApiType codes from the scanner catalog DB (ApiTypeEnum.CatalogNvidia /
+# CatalogNova). Merged under any CREDENTIALS_PROVIDER_MAP from .env so the
+# two keys load without editing every deployment's env file.
+_API_TYPE_DEFAULTS = {"777934": "nvidia", "962735": "nova"}
+
+
 def _provider_map(raw: str) -> dict[str, str]:
+    merged = dict(_API_TYPE_DEFAULTS)
     try:
         data = json.loads(raw or "{}")
-        return {str(k): str(v) for k, v in data.items()} if isinstance(
-            data, dict) else {}
+        if isinstance(data, dict):
+            merged.update({str(k): str(v) for k, v in data.items()})
     except (TypeError, ValueError):
-        return {}
+        pass
+    return merged
 
 
 def get_credential_pool() -> CredentialPool:

@@ -166,7 +166,7 @@ class Settings(BaseSettings):
     FACELESS_FPS: int = 30
     FACELESS_CAPTION_FONT: str = "DejaVu Sans"
     FACELESS_HINDI_CAPTION_FONT: str = "Nirmala UI"
-    SCRIPT_PROVIDERS: str = "groq,cohere,gemini"
+    SCRIPT_PROVIDERS: str = "nova,nvidia,groq,cohere,gemini"
     IMAGE_PROVIDERS: str = "stability,leonardo,piapi,pollinations,unsplash,pexels"
     # Text-to-video: best paid model first, free stock/ffmpeg last.
     VIDEO_PROVIDERS: str = "kling,piapi,replicate,pexels,slideshow"
@@ -182,9 +182,22 @@ class Settings(BaseSettings):
     MUSIC_ENABLED: bool = False
     MUSIC_VOLUME: float = 0.10
 
-    # Script LLMs (all optional; first configured provider wins)
+    # Script + agent LLMs (all optional; first configured provider wins)
+    NVIDIA_API_KEY: str = ""
+    NOVA_API_KEY: str = ""
     COHERE_API_KEY: str = ""
     CEREBRAS_API_KEY: str = ""
+    # NVIDIA NIM (OpenAI-compatible). Only nano-omni answered a full script
+    # prompt on the free NIM keys; qwen is fast on short chats but stalls on
+    # long prompts; super-vl needs a bigger reasoning budget. The adapter
+    # triples max_tokens and falls through the chain.
+    NVIDIA_SCRIPT_MODEL: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    NVIDIA_SCRIPT_MODEL_FALLBACKS: str = (
+        "qwen/qwen4-35b-a3b,nvidia/nemotron-3.5-super-vl-120b-a12b")
+    # Amazon Nova (api.nova.amazon.com). No response_format support; JSON is
+    # requested in the prompt and cleaned. lite is fast/default, pro falls back.
+    NOVA_SCRIPT_MODEL: str = "nova-2-lite-v1"
+    NOVA_SCRIPT_MODEL_FALLBACKS: str = "nova-pro-v1,nova-micro-v1"
     GROQ_SCRIPT_MODEL: str = "openai/gpt-oss-120b"
     GEMINI_SCRIPT_MODEL: str = "gemini-2.0-flash"
     COHERE_SCRIPT_MODEL: str = "command-r-plus-08-2024"
@@ -277,9 +290,9 @@ class Settings(BaseSettings):
     # leaked user token. Empty string keeps the legacy "load everything"
     # behavior.
     CREDENTIALS_PROVIDER_ALLOWLIST: str = (
-        "gemini,groq,cohere,cerebras,stability,leonardo,piapi,unsplash,"
-        "replicate,elevenlabs,sarvam,assemblyai,voyage,upstage,weatherapi,"
-        "pexels,tmdb,kling,openrouter")
+        "nvidia,nova,gemini,groq,cohere,cerebras,stability,leonardo,piapi,"
+        "unsplash,replicate,elevenlabs,sarvam,assemblyai,voyage,upstage,"
+        "weatherapi,pexels,tmdb,kling,openrouter")
     # Periodic, read-only validation of the keys Hope actually uses. State is
     # local (never written back to the scanner DB). Invalid 401/403 keys are
     # quarantined in-process; 429/5xx failures get a short cooldown.

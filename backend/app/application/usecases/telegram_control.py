@@ -1057,7 +1057,7 @@ class TelegramControlService:
 
     async def _ai_chat(self, db, st, uid: int, chat_id, prompt: str) -> None:
         """Optional tiny LLM fallback; known intents never reach this path."""
-        from app.infrastructure.llm.groq_free import build_groq
+        from app.infrastructure.ai.script_writer import agent_chat
 
         system = ("You are Hope, a concise movie/reel assistant. Reply in "
                   "under 70 words. For actions tell the user to say: "
@@ -1065,8 +1065,10 @@ class TelegramControlService:
                   "<movie> 10-15 min', 'continue the movie', 'status', or "
                   "'trending' in AI mode.")
         try:
-            answer = await build_groq().chat(prompt, system=system,
-                                             max_tokens=160)
+            answer, _provider, _err = await agent_chat(
+                prompt, self._settings, system=system, max_tokens=160)
+            if not answer:
+                raise RuntimeError(_err or "no agent LLM")
             await self._bot.send_message(chat_id, answer[:3500])
         except Exception:
             await self._bot.send_message(chat_id, AI_HELP)

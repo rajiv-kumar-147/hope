@@ -44,7 +44,13 @@ services:
       - key: R2_PUBLIC_BASE_URL
         sync: false
 
-      # --- AI LLM (Groq / Gemini Free Tier) ---
+      # --- AI LLM (Nova / NVIDIA NIM / Groq / Gemini) ---
+      - key: SCRIPT_PROVIDERS
+        value: nova,nvidia,groq,cohere,gemini
+      - key: NOVA_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: GEMINI_API_KEY
