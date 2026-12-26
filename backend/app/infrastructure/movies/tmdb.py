@@ -7,6 +7,7 @@ Graceful: no key -> returns [] so caller falls back to cache.
 import httpx
 
 from app.domain.entities import TrendItem
+from app.infrastructure.credentials.runtime import api_key as pool_key
 
 BASE = "https://api.themoviedb.org/3"
 IMG = "https://image.tmdb.org/t/p/w500"
@@ -99,4 +100,5 @@ def build_tmdb() -> TmdbAdapter:
     from app.core.config import get_settings
 
     s = get_settings()
-    return TmdbAdapter(s.TMDB_API_KEY, s.TMDB_LANGUAGE, s.TMDB_REGION)
+    return TmdbAdapter(pool_key("tmdb", s.TMDB_API_KEY),
+                       s.TMDB_LANGUAGE, s.TMDB_REGION)

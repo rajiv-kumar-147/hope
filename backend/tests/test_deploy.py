@@ -57,7 +57,7 @@ def test_blueprint_files_exist():
     assert "ffmpeg" in docker and "uvicorn app.main:app" in docker
     render = (PROJECT_ROOT / "render.yaml").read_text()
     assert "healthCheckPath: /healthz" in render and "R2_BUCKET" in render
-    front = (PROJECT_ROOT / "frontend" / "index.html").read_text()
+    front = (PROJECT_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
     for marker in ("/api/trending", "/api/videos/generate",
                    "/api/clips/generate", "/api/publish", "/api/analytics"):
         assert marker in front, marker

@@ -3,8 +3,10 @@
 Same SQLAlchemy code runs on both — switch via DATABASE_URL only.
 """
 
+import asyncio
 from pathlib import Path
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -45,9 +47,15 @@ def get_engine():
                 url, connect_args={"check_same_thread": False}, future=True
             )
         else:
-            # Neon / Postgres on free tier: tiny pool.
+            # Neon / Postgres on free tier: tiny pool. Neon (and NAT gateways)
+            # silently drop connections that stay idle for ~5 minutes, so
+            # recycle pooled ones and fail fast instead of hanging forever on
+            # a black-holed socket.
             _engine = create_async_engine(
-                url, pool_size=3, max_overflow=2, pool_pre_ping=True, future=True
+                url, pool_size=3, max_overflow=2, pool_pre_ping=True,
+                pool_recycle=240,
+                connect_args={"command_timeout": 120},
+                future=True,
             )
         _engine_loop = loop
         _SessionFactory = None
@@ -62,6 +70,41 @@ def get_session_factory():
             engine, class_=AsyncSession, expire_on_commit=False
         )
     return _SessionFactory
+
+
+async def run_with_db_keepalive(
+    db: AsyncSession, awaitable, *, interval: float = 60.0
+):
+    """Await long non-DB work while keeping this session's connection alive.
+
+    A 10-15 minute ffmpeg cut (or a paid video generation) holds one checked
+    out connection with no traffic. Neon and NAT gateways drop TCP links that
+    sit idle for ~5 minutes, so the next commit raises "connection was
+    closed" and the whole job is lost. Run a trivial SELECT on the same
+    session every ``interval`` seconds while the work runs; on a dead link,
+    roll back so the next tick checks a fresh connection out of the pool.
+    """
+    task = asyncio.ensure_future(awaitable)
+    loop = asyncio.get_running_loop()
+    next_ping = loop.time() + interval
+    try:
+        while True:
+            remaining = max(0.0, next_ping - loop.time())
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if done:
+                return task.result()
+            try:
+                await db.execute(
+                    text("SELECT 1"), execution_options={"autoflush": False})
+            except Exception:
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+            next_ping = loop.time() + interval
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 async def init_db() -> None:

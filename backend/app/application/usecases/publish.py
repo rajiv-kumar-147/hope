@@ -6,14 +6,21 @@ is never re-uploaded. dry_run validates + completes without platform APIs.
 
 from datetime import datetime, timedelta
 
+import httpx
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
+from app.application.usecases.workflow import (ApprovalUseCase,
+                                               facebook_is_video, post_url)
+from app.core.config import get_settings
 from app.core.storage import Storage
-from app.infrastructure.db_models import Clip, Job, ScheduledPost
+from app.infrastructure.db_models import (Clip, Job, PublishRecord,
+                                          ScheduledPost)
 from app.infrastructure.publishers import factory as pub_factory
 from app.infrastructure.publishers.base import ClipPayload
 
 MAX_ATTEMPTS = 3
+ACCOUNT = "primary"
 
 
 def post_out(p: ScheduledPost) -> dict:
@@ -69,7 +76,22 @@ class PublishUseCase:
                 raise ValueError(f"clip not found: {cid}")
             if not (clip.title or "").strip():
                 raise ValueError(f"clip not packaged (run package first): {cid}")
+            approval = await ApprovalUseCase().get(db, cid)
+            if get_settings().REQUIRE_APPROVAL and not dry_run:
+                if approval is None or approval.state not in ("APPROVED", "PUBLISHED"):
+                    state = approval.state if approval else "none"
+                    raise ValueError(f"clip not approved: {cid} (state={state})")
             for plat in platforms:
+                existing = (await db.execute(
+                    select(ScheduledPost).where(
+                        ScheduledPost.clip_id == cid,
+                        ScheduledPost.platform == plat,
+                        ScheduledPost.dry_run.is_(False),
+                        ScheduledPost.status.in_(["queued", "done"]))
+                )).scalars().first()
+                if existing is not None:
+                    state = "published" if existing.status == "done" else "scheduled"
+                    raise ValueError(f"clip already {state} on {plat}: {cid}")
                 posts.append(ScheduledPost(
                     user_id=user_id, clip_id=cid, platform=plat,
                     run_at=base, status="queued", dry_run=dry_run))
@@ -91,14 +113,18 @@ class PublishUseCase:
             await db.refresh(p)
         return job, posts
 
-    async def process_due(self, db, now: datetime | None = None) -> dict:
+    async def process_due(self, db, now: datetime | None = None,
+                          clip_ids: list[str] | None = None) -> dict:
         """Upload due queued posts. Returns {"processed","done","failed"}."""
         now = now or datetime.utcnow()
-        rows = (await db.execute(
-            select(ScheduledPost).where(
-                ScheduledPost.status == "queued", ScheduledPost.run_at <= now,
-                ScheduledPost.attempts < MAX_ATTEMPTS))).scalars().all()
+        q = select(ScheduledPost).where(
+            ScheduledPost.status == "queued", ScheduledPost.run_at <= now,
+            ScheduledPost.attempts < MAX_ATTEMPTS)
+        if clip_ids:
+            q = q.where(ScheduledPost.clip_id.in_(clip_ids))
+        rows = (await db.execute(q)).scalars().all()
         done = failed = 0
+        published_clips: set[str] = set()
         for post in rows:
             if post.status != "queued":  # idempotency guard
                 continue
@@ -113,34 +139,123 @@ class PublishUseCase:
                 continue
             post.attempts += 1
             try:
-                ext_id = await self._upload_one(db, post)
+                ext_id, is_video = await self._upload_one(db, post)
                 post.status = "done"
                 post.external_post_id = ext_id
                 post.error = ""
+                published_clips.add(post.clip_id)
+                try:
+                    url = post_url(post.platform, ext_id, is_video=is_video)
+                    await ApprovalUseCase().mark_published(db, post.clip_id, url)
+                except Exception:
+                    pass
                 done += 1
             except Exception as exc:
                 post.error = str(exc)[:2000]
                 if post.attempts >= MAX_ATTEMPTS:
                     post.status = "dead"  # dead-letter, needs human look
+                    try:
+                        await ApprovalUseCase().mark_upload_failed(
+                            db, post.clip_id, post.error)
+                    except Exception:
+                        pass
                 # else stays queued; scheduler backs off via run_at push
                 post.run_at = now + timedelta(minutes=2 ** post.attempts)
                 failed += 1
             post.updated_at = datetime.utcnow()
         await db.commit()
+        if published_clips:
+            # Delete a clip only after *every* platform for it is terminal.
+            # A still-queued platform makes sweep_clips skip it.
+            try:
+                from app.application.usecases.retention import RetentionUseCase
+
+                await RetentionUseCase(self._storage).sweep_clips(
+                    db, clip_ids=list(published_clips),
+                    ignore_grace=True, limit=len(published_clips))
+            except Exception:
+                pass
         return {"processed": len(rows), "done": done, "failed": failed}
 
-    async def _upload_one(self, db, post: ScheduledPost) -> str:
+    async def _upload_one(self, db, post: ScheduledPost) -> tuple[str, bool]:
         clip = (await db.execute(
             select(Clip).where(Clip.id == post.clip_id))).scalars().first()
         if clip is None:
             raise RuntimeError("clip deleted; cancelling post")
+        duration = max(0.0, float((clip.end or 0.0) - (clip.start or 0.0)))
+        is_video = bool(post.platform == "facebook"
+                        and facebook_is_video(duration))
+
+        approval_uc = ApprovalUseCase()
+        if get_settings().REQUIRE_APPROVAL:
+            approval = await approval_uc.get(db, clip.id)
+            if approval is None or approval.state not in (
+                    "APPROVED", "UPLOAD_FAILED", "PUBLISHING"):
+                state = approval.state if approval else "none"
+                raise RuntimeError(f"clip not approved (state={state})")
+
+        # Duplicate-upload guard: claim (clip, platform, account) atomically.
+        rec = (await db.execute(
+            select(PublishRecord).where(
+                PublishRecord.clip_id == clip.id,
+                PublishRecord.platform == post.platform,
+                PublishRecord.account == ACCOUNT))).scalars().first()
+        if rec is not None:
+            if rec.status == "done":
+                return rec.external_post_id, is_video
+            if rec.status in ("uploading", "unknown"):
+                raise RuntimeError(
+                    "upload already in progress or timed out; not retrying "
+                    "blindly to avoid a duplicate post")
+            rec.status = "uploading"
+            rec.error = ""
+            await db.commit()
+        else:
+            rec = PublishRecord(clip_id=clip.id, platform=post.platform,
+                                account=ACCOUNT, status="uploading")
+            db.add(rec)
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                rec = (await db.execute(
+                    select(PublishRecord).where(
+                        PublishRecord.clip_id == clip.id,
+                        PublishRecord.platform == post.platform,
+                        PublishRecord.account == ACCOUNT))).scalars().first()
+                if rec is not None and rec.status == "done":
+                    return rec.external_post_id, is_video
+                raise RuntimeError("upload already claimed by another worker") from None
+
+        try:
+            await approval_uc.mark_publishing(db, clip.id)
+        except Exception:
+            pass  # already publishing/published
+
         uploader = pub_factory.create(post.platform)
         payload = ClipPayload(
             clip_id=clip.id, title=clip.title, description=clip.description or "",
             hashtags=[t for t in (clip.hashtags or "").split(",") if t],
-            video_url=clip.s3_url)
-        file_path = await self._resolve_file(clip.s3_url)
-        return await uploader.publish(payload, file_path)
+            video_url=clip.s3_url,
+            duration_seconds=max(0.0, float(
+                (clip.end or 0.0) - (clip.start or 0.0))))
+        try:
+            file_path = await self._resolve_file(clip.s3_url)
+            ext_id = await uploader.publish(payload, file_path)
+            if post.platform == "facebook":
+                is_video = bool(getattr(uploader, "last_was_video", is_video))
+        except Exception as exc:
+            timed_out = isinstance(
+                exc, (httpx.TimeoutException, httpx.ReadTimeout, httpx.ConnectTimeout))
+            rec.status = "unknown" if timed_out else "failed"
+            rec.error = str(exc)[:2000]
+            await db.commit()
+            raise
+        rec.status = "done"
+        rec.external_post_id = str(ext_id)
+        rec.error = ""
+        await db.commit()
+        return str(ext_id), is_video
 
     async def _resolve_file(self, s3_url: str) -> str:
         from pathlib import Path

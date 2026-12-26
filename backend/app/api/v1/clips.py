@@ -25,6 +25,9 @@ class GenerateIn(BaseModel):
     ratio: str = Field(default="9:16")
     strategy: str = "auto"
     thumbnail_text: str = ""
+    subtitles: bool = False
+    subtitle_lang: str = "hinglish"
+    outro_text: str = ""
 
 
 class UpdateIn(BaseModel):
@@ -49,6 +52,8 @@ async def generate(body: GenerateIn, db: AsyncSession = Depends(get_db),
             db, master_video_id=body.master_video_id, count=body.count,
             min_len=body.min_len, max_len=body.max_len, ratio=body.ratio,
             strategy=body.strategy, thumbnail_text=body.thumbnail_text,
+            subtitles=body.subtitles, subtitle_lang=body.subtitle_lang,
+            outro_text=body.outro_text,
             user_id=get_settings().DEFAULT_USER_ID)
         return ok(_job_out(job))
     except Exception as exc:

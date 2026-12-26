@@ -84,6 +84,93 @@ class Storage:
         await anyio.to_thread.run_sync(lambda: shutil.copyfile(str(path), str(dest)))
         return f"/media/{key}"
 
+    def local_path(self, url: str) -> Path | None:
+        """Resolve a /media/<name> URL to a file inside the local store.
+
+        Returns ``None`` for remote URLs and for any path that tries to escape
+        the media directory. This is the only place retention code resolves a
+        stored URL, so traversal protection lives in one spot.
+        """
+        url = str(url or "").strip()
+        if not url.startswith("/media/"):
+            return None
+        relative = url[len("/media/"):].replace("\\", "/")
+        if not relative or relative.startswith("/") or ".." in relative.split("/"):
+            return None
+        base = self._local.resolve()
+        candidate = (base / relative).resolve()
+        if candidate != base and base not in candidate.parents:
+            return None
+        return candidate
+
+    def owns_url(self, url: str) -> bool:
+        """True only for objects this Storage instance is allowed to delete."""
+        url = str(url or "").strip()
+        if not url:
+            return False
+        if self.local_path(url) is not None:
+            return True
+        return bool(self.backend == "r2" and self._public
+                    and url.startswith(self._public + "/"))
+
+    def owned_prefixes(self) -> list[str]:
+        """URL prefixes this backend may own; used to skip foreign sources."""
+        prefixes = ["/media/"]
+        if self.backend == "r2" and self._public:
+            prefixes.append(self._public + "/")
+        return prefixes
+
+    async def delete_url(self, url: str) -> bool:
+        """Delete a stored object by its public URL. Returns True if removed.
+
+        Remote third-party URLs are never deleted (Hope does not own them).
+        Local files are removed only inside the configured media directory.
+        """
+        url = str(url or "").strip()
+        if not url:
+            return False
+        if url.startswith("/media/"):
+            candidate = self.local_path(url)
+            if candidate is None or not candidate.is_file():
+                return False
+            try:
+                await anyio.to_thread.run_sync(candidate.unlink)
+                return True
+            except OSError:
+                return False
+        if self.backend == "r2" and self._public and url.startswith(
+                self._public + "/"):
+            key = url[len(self._public) + 1:]
+            try:
+                client = self._client()
+                await anyio.to_thread.run_sync(
+                    lambda: client.delete_object(Bucket=self._bucket, Key=key))
+                return True
+            except Exception:
+                return False
+        return False
+
+    def usage(self) -> dict:
+        """Bytes and file count for the local media store."""
+        total = 0
+        files = 0
+        try:
+            for item in self._local.rglob("*"):
+                if item.is_file():
+                    total += item.stat().st_size
+                    files += 1
+        except OSError:
+            pass
+        disk = {}
+        try:
+            stats = shutil.disk_usage(str(self._local))
+            disk = {"total": stats.total, "used": stats.used,
+                    "free": stats.free}
+        except OSError:
+            pass
+        return {"backend": self.backend, "files": files, "bytes": total,
+                "disk": disk, "local_dir": str(self._local)}
+
     @property
     def local_dir(self) -> Path:
         return self._local
@@ -93,6 +180,9 @@ def build_storage() -> Storage:
     from app.core.config import get_settings
 
     s = get_settings()
+    backend = (s.STORAGE_BACKEND or "auto").lower()
+    if backend == "local":
+        return Storage(local_dir=s.LOCAL_STORAGE_DIR)
     return Storage(
         endpoint=s.R2_ENDPOINT,
         access_key=s.R2_ACCESS_KEY,

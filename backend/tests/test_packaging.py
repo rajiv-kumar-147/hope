@@ -5,6 +5,8 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.helpers import generate_video
+
 os.environ["SKIP_SCHEDULER"] = "True"
 
 
@@ -35,9 +37,7 @@ def _make_clip(client) -> str:
     pr = client.post("/api/prompts/enhance", json={
         "raw": "avengers endgame deleted scene", "style": "Cinematic"}).json()
     pid = pr["data"]["prompt"]["id"]
-    vid = client.post("/api/videos/generate",
-                      json={"prompt_id": pid, "duration": 10}).json(
-                      )["data"]["result"]["master_video_id"]
+    vid = generate_video(client, prompt_id=pid, duration=10)
     g = client.post("/api/clips/generate",
                     json={"master_video_id": vid, "count": 1}).json()
     return g["data"]["result"]["clip_ids"][0]

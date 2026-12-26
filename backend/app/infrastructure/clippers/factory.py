@@ -3,7 +3,9 @@
 from app.infrastructure.clippers import ffmpeg_clipper
 from app.infrastructure.clippers.strategies import (
     AiHighlightStrategy,
+    EnergyStrategy,
     SceneDetectStrategy,
+    SequentialStrategy,
     ViralHookStrategy,
 )
 
@@ -14,8 +16,16 @@ class ClipperFactory:
 
     async def pick_windows(self, *, duration: float, clip_len: float,
                            count: int, strategy: str = "auto",
-                           context: str = ""):
+                           context: str = "", start_at: float = 0.0,
+                           source_path: str = ""):
         strategy = (strategy or "auto").lower()
+        if strategy in ("sequential", "sequence"):
+            return SequentialStrategy().pick(
+                duration, clip_len, count, start_at=start_at), "sequential"
+        if strategy in ("energy", "viral_energy", "loud"):
+            wins = await EnergyStrategy().pick(
+                duration, clip_len, count, source_path=source_path)
+            return wins, "energy"
         if strategy in ("auto", "ai", "ai_highlight"):
             wins = await AiHighlightStrategy(self._enhancer).pick(
                 duration, clip_len, count, context)

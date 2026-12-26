@@ -1,0 +1,1026 @@
+"""Structured short-form script writer with variety memory.
+
+Pipeline:
+  angle bank -> ideation (8 scored candidates) -> script (top angle)
+  -> similarity gate (regenerate if it repeats a recent reel)
+  -> randomized template (never the same canned script twice)
+
+Providers (first configured wins, then fallback):
+  groq -> gemini -> cohere -> cerebras -> deterministic template
+
+The output is always a dict:
+  {title, hook, scenes:[{narration, image_prompt, on_screen}], caption,
+   hashtags, provider, angle, angle_id, ideation_provider, similarity}
+so the reel pipeline never dies on one provider's quota/outage.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+
+import httpx
+
+from app.application.usecases.reel_angles import (language_key, max_similarity,
+                                                  pick_angle)
+from app.core.config import get_settings
+from app.infrastructure.credentials.runtime import with_credential
+
+_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+_CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
+_COHERE_URL = "https://api.cohere.com/v2/chat"
+
+_BAD_CHARS = {"\ufffd": "", "\u2011": "-", "\u2013": "-", "\u2014": "-",
+              "\u00a0": " ", "\u200b": "", "\u200c": "", "\u200d": ""}
+
+_SCORE_KEYS = ("curiosity", "specificity", "emotion", "save_worthiness",
+               "audience_fit")
+
+_ARCHETYPES = ("mistake", "myth", "contrarian", "method", "story", "warning",
+               "challenge", "question", "list", "transformation")
+
+
+def _tidy(text: str) -> str:
+    text = str(text or "")
+    for bad, good in _BAD_CHARS.items():
+        text = text.replace(bad, good)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _clean_json(text: str) -> str:
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?", "", text, flags=re.I | re.M).strip()
+    text = re.sub(r"```$", "", text, flags=re.M).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        return text[start:end + 1]
+    start, end = text.find("["), text.rfind("]")
+    if start >= 0 and end > start:
+        return text[start:end + 1]
+    return text
+
+
+def _parse(text: str) -> dict | list:
+    return json.loads(_clean_json(text))
+
+
+# ---------------------------------------------------------------------------
+# Candidate scoring
+# ---------------------------------------------------------------------------
+
+def _score_candidate(candidate: dict) -> dict:
+    raw = candidate.get("scores")
+    scores = raw if isinstance(raw, dict) else {}
+    clean: dict[str, float] = {}
+    total = 0.0
+    for key in _SCORE_KEYS:
+        try:
+            value = float(scores.get(key, 0))
+        except (TypeError, ValueError):
+            value = 0.0
+        value = max(0.0, min(10.0, value))
+        clean[key] = value
+        total += value
+    candidate["scores"] = clean
+    candidate["total"] = round(total, 2)
+    return candidate
+
+
+def _normalize_candidates(data: dict | list, language: str) -> list[dict]:
+    raw = data.get("candidates") if isinstance(data, dict) else data
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        angle = _tidy(item.get("angle") or item.get("idea") or "")
+        title = _tidy(item.get("title") or "")
+        hook = _tidy(item.get("hook") or "")
+        if not angle and not title and not hook:
+            continue
+        if not angle:
+            angle = title or hook
+        if not title:
+            title = angle[:100]
+        if not hook:
+            hook = angle[:140]
+        probe = f"{title} {hook}"
+        if max_similarity(probe, seen) > 0.82:
+            continue
+        candidate = {
+            "angle": angle[:240],
+            "title": title[:120],
+            "hook": hook[:200],
+            "archetype": _tidy(item.get("archetype") or "")[:32],
+            "emotion": _tidy(item.get("emotion") or "")[:32],
+            "audience": _tidy(item.get("audience") or "")[:64],
+            "why": _tidy(item.get("why") or "")[:240],
+        }
+        out.append(_score_candidate(candidate))
+        seen.append(probe)
+    out.sort(key=lambda c: c.get("total", 0.0), reverse=True)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Prompts
+# ---------------------------------------------------------------------------
+
+def _avoid_line(avoid: list[str], limit: int = 26) -> str:
+    rows = [str(x).strip()[:220] for x in (avoid or []) if str(x).strip()]
+    if not rows:
+        return ""
+    rows = rows[:limit]
+    return ("Recently used reels — DO NOT repeat, paraphrase, or reuse the "
+            "same hook structure:\n- " + "\n- ".join(rows) + "\n")
+
+
+def _ideation_prompt(topic: str, niche: str, language: str, angle: str,
+                     avoid: list[str], candidates: int) -> str:
+    return f"""You are a viral short-form content strategist for Indian Instagram Reels and Facebook Reels.
+
+Pillar / niche: {niche}
+Selected angle (the core promise): {angle or topic}
+Language: {language}
+Language rule: write angle, title and hook in {language}. Hindi must use Devanagari, not Roman.
+{_avoid_line(avoid)}
+Generate {candidates} DISTINCT executions of this same angle. Each execution must use a
+different example, number, story, or framing. Use at least four different archetypes from:
+{", ".join(_ARCHETYPES)}.
+The audience is Indian 18-30 year olds: students, first-jobbers and young professionals.
+Score every candidate honestly from 0-10 on curiosity, specificity, emotion,
+save_worthiness and audience_fit. A generic "work hard" line must score low.
+
+Return STRICT JSON only:
+{{
+  "candidates": [
+    {{
+      "angle": "one specific, concrete angle in one sentence",
+      "title": "clickable title, max 80 chars",
+      "hook": "first spoken line, under 12 words, pattern interrupt",
+      "archetype": "one of the archetypes above",
+      "emotion": "curiosity|relief|regret|hope|pride|fear|urgency|surprise",
+      "audience": "students|young professionals|couples|parents|beginners|everyone",
+      "why": "why this can go viral in one short line",
+      "scores": {{"curiosity": 0, "specificity": 0, "emotion": 0,
+                  "save_worthiness": 0, "audience_fit": 0}}
+    }}
+  ]
+}}
+
+Rules:
+- No two candidates may make the same promise.
+- Use one concrete number, technique, example or mini-story per candidate.
+- No medical cures, guaranteed income, fake claims, or copied creator scripts.
+- Do not mention the recently used titles/hooks above.
+"""
+
+
+def _script_prompt(topic: str, niche: str, language: str, scenes: int,
+                   seconds: int, seeds: list[str] | None, feedback: str,
+                   angle: str, candidate: dict, avoid: list[str]) -> str:
+    seed_line = ""
+    if seeds:
+        seed_line = ("Trending seeds (inspiration only; never mention "
+                     "copyrighted titles/characters): "
+                     + "; ".join(seeds[:8]) + "\n")
+    feedback_line = ""
+    if feedback:
+        feedback_line = ("Reviewer feedback to apply (do not mention it): "
+                         f"{feedback[:800]}\n")
+    chosen_hook = (candidate.get("hook") or "").strip()
+    chosen_title = (candidate.get("title") or "").strip()
+    chosen_line = ""
+    if chosen_hook or chosen_title:
+        chosen_line = (f"Best candidate hook: {chosen_hook}\n"
+                       f"Best candidate title: {chosen_title}\n")
+    budget = max(45, min(240, int(seconds * 2.2)))
+    per = max(10, budget // max(1, scenes))
+    return f"""You are a short-form video writer. Write an original, monetizable faceless reel.
+
+Selected angle (do not change the core promise): {angle}
+Niche: {niche}
+Topic: {topic or niche}
+Language: {language}
+Language rule: write EVERY field (title, hook, narration, on_screen, caption) in {language}.
+For Hindi use Devanagari script, not Roman/English; only unavoidable brand names may stay English.
+Target length: {seconds} seconds ({budget} spoken words maximum)
+Scenes: exactly {scenes}
+{chosen_line}{seed_line}{feedback_line}{_avoid_line(avoid)}
+Return STRICT JSON only (no markdown, no commentary):
+{{
+  "title": "clickable title, max 80 chars, curiosity gap",
+  "hook": "spoken first line under 12 words, must match the first scene",
+  "scenes": [
+    {{"narration": "1-2 short spoken sentences, at most {per} words",
+      "image_prompt": "cinematic vertical 9:16 photo prompt, safe for work, fully clothed, modest, non-sexual, no nudity, no text, no logos",
+      "on_screen": "short bold caption, max 6 words"}}
+  ],
+  "caption": "Facebook caption, 1-2 sentences + a question or save CTA, max 300 chars",
+  "hashtags": ["5-8", "lowercase", "tags"]
+}}
+
+Viral rules:
+- First sentence is a pattern interrupt. First scene must match "hook" exactly.
+- Put one concrete number, name, technique, or mini-story in the first half.
+- No generic platitudes like "work hard", "believe in yourself", "never give up",
+  "mehnat karo", "sapne dekho", "kamyabi milegi". Make a specific claim instead.
+- Every scene must open a loop or give a reason to keep watching.
+- The last scene must end with a save/follow/comment CTA connected to the angle.
+- No medical cures, guaranteed income, fake claims, copyrighted characters,
+  celebrities, logos, or movie stills.
+- image_prompt must describe a photorealistic, safe-for-work scene: fully clothed
+  people, modest clothing, non-sexual, no nudity, no cleavage, no lingerie,
+  no bikini, no revealing outfits, no suggestive poses, no text.
+- Total narration across all scenes must be at most {budget} words; each scene at
+  most {per} words. Keep it fast and punchy.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Provider calls
+# ---------------------------------------------------------------------------
+
+async def _groq(prompt: str, key: str, model: str, *,
+                temperature: float = 0.75, top_p: float = 0.95,
+                presence_penalty: float = 0.3, max_tokens: int = 2600,
+                json_mode: bool = True) -> str:
+    if not key:
+        raise RuntimeError("GROQ_API_KEY not configured")
+    body = {"model": model, "temperature": temperature, "top_p": top_p,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}]}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    if presence_penalty is not None:
+        body["presence_penalty"] = presence_penalty
+    async with httpx.AsyncClient(timeout=90) as c:
+        r = await c.post(_GROQ_URL, headers={"Authorization": f"Bearer {key}"},
+                         json=body)
+        if r.status_code == 400 and "response_format" in r.text:
+            body.pop("response_format", None)
+            r = await c.post(_GROQ_URL,
+                             headers={"Authorization": f"Bearer {key}"},
+                             json=body)
+        if r.status_code == 404 and model != "openai/gpt-oss-120b":
+            body["model"] = "openai/gpt-oss-120b"
+            r = await c.post(_GROQ_URL,
+                             headers={"Authorization": f"Bearer {key}"},
+                             json=body)
+        r.raise_for_status()
+        msg = r.json()["choices"][0].get("message") or {}
+        text = msg.get("content") or ""
+        if not text.strip():
+            raise RuntimeError("groq returned empty content")
+        return text
+
+
+async def _cerebras(prompt: str, key: str, model: str, *,
+                    temperature: float = 0.75, top_p: float = 0.95,
+                    presence_penalty: float = 0.3, max_tokens: int = 2200,
+                    json_mode: bool = True) -> str:
+    if not key:
+        raise RuntimeError("CEREBRAS_API_KEY not configured")
+    body = {"model": model, "temperature": temperature, "top_p": top_p,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}]}
+    if presence_penalty is not None:
+        body["presence_penalty"] = presence_penalty
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.post(_CEREBRAS_URL,
+                         headers={"Authorization": f"Bearer {key}"}, json=body)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"]
+
+
+async def _gemini(prompt: str, key: str, model: str, *,
+                  temperature: float = 0.75, top_p: float = 0.95,
+                  presence_penalty: float = 0.3, max_tokens: int = 2200,
+                  json_mode: bool = True) -> str:
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY not configured")
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model}:generateContent")
+    config: dict = {"temperature": temperature, "topP": top_p,
+                    "maxOutputTokens": max_tokens}
+    if json_mode:
+        config["responseMimeType"] = "application/json"
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.post(url, params={"key": key}, json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": config})
+        r.raise_for_status()
+        data = r.json()
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+async def _cohere(prompt: str, key: str, model: str, *,
+                  temperature: float = 0.75, top_p: float = 0.95,
+                  presence_penalty: float = 0.3, max_tokens: int = 2200,
+                  json_mode: bool = True) -> str:
+    if not key:
+        raise RuntimeError("COHERE_API_KEY not configured")
+    body = {"model": model, "temperature": temperature, "p": top_p,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}]}
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.post(_COHERE_URL, headers={"Authorization": f"Bearer {key}"},
+                         json=body)
+        r.raise_for_status()
+        data = r.json()
+    msg = data.get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        return "".join(str(p.get("text", "")) for p in content
+                       if isinstance(p, dict))
+    return str(content or "")
+
+
+def _providers(settings) -> list[str]:
+    return [p.strip().lower() for p in (settings.SCRIPT_PROVIDERS or "").split(",")
+            if p.strip()]
+
+
+async def _call_provider(name: str, prompt: str, settings, *,
+                         temperature: float, max_tokens: int,
+                         json_mode: bool = True) -> str:
+    common = {"temperature": temperature, "top_p": _float_setting(
+        settings, "FACELESS_TOP_P", 0.95), "presence_penalty": _float_setting(
+        settings, "FACELESS_PRESENCE_PENALTY", 0.3),
+        "max_tokens": max_tokens, "json_mode": json_mode}
+    if name == "groq":
+        return await with_credential(
+            "groq", getattr(settings, "GROQ_API_KEY", ""),
+            lambda key: _groq(prompt, key, getattr(
+                settings, "GROQ_SCRIPT_MODEL", "openai/gpt-oss-120b"), **common))
+    if name == "gemini":
+        return await with_credential(
+            "gemini", getattr(settings, "GEMINI_API_KEY", ""),
+            lambda key: _gemini(prompt, key, getattr(
+                settings, "GEMINI_SCRIPT_MODEL", "gemini-2.0-flash"), **common))
+    if name == "cohere":
+        return await with_credential(
+            "cohere", getattr(settings, "COHERE_API_KEY", ""),
+            lambda key: _cohere(prompt, key, getattr(
+                settings, "COHERE_SCRIPT_MODEL", "command-r-plus-08-2024"),
+                **common))
+    if name == "cerebras":
+        return await with_credential(
+            "cerebras", getattr(settings, "CEREBRAS_API_KEY", ""),
+            lambda key: _cerebras(prompt, key, getattr(
+                settings, "CEREBRAS_SCRIPT_MODEL", "gpt-oss-120b"), **common))
+    raise RuntimeError(f"unknown script provider {name}")
+
+
+def _float_setting(settings, name: str, default: float) -> float:
+    try:
+        return float(getattr(settings, name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+async def _run_chain(prompt: str, settings, *, temperature: float,
+                     max_tokens: int, json_mode: bool = True
+                     ) -> tuple[str, str, str]:
+    last_err = ""
+    for name in _providers(settings):
+        try:
+            text = await _call_provider(
+                name, prompt, settings, temperature=temperature,
+                max_tokens=max_tokens, json_mode=json_mode)
+            if text and text.strip():
+                return text, name, ""
+            last_err = f"{name}: empty response"
+        except Exception as exc:
+            last_err = f"{name}: {str(exc)[:220]}"
+    return "", "", last_err
+
+
+async def _ideate(topic: str, niche: str, language: str, angle: str,
+                  avoid: list[str], settings, *,
+                  rng: random.Random) -> tuple[dict | None, str, str]:
+    count = max(4, min(12, int(_float_setting(
+        settings, "FACELESS_IDEATION_CANDIDATES", 8))))
+    prompt = _ideation_prompt(topic, niche, language, angle, avoid, count)
+    text, provider, err = await _run_chain(
+        prompt, settings,
+        temperature=_float_setting(settings, "FACELESS_IDEATION_TEMPERATURE", 0.85),
+        max_tokens=2400, json_mode=True)
+    if not text:
+        return None, "", err
+    try:
+        candidates = _normalize_candidates(_parse(text), language)
+    except Exception as exc:
+        return None, provider, f"{provider}: bad ideation JSON: {str(exc)[:160]}"
+    if not candidates:
+        return None, provider, f"{provider}: no usable candidates"
+    best = candidates[0]
+    top = [c for c in candidates
+           if float(c.get("total", 0)) >= float(best.get("total", 0)) - 1.0]
+    return dict(rng.choice(top or [best])), provider, ""
+
+
+# ---------------------------------------------------------------------------
+# Deterministic fallback pools (randomised on every use)
+# ---------------------------------------------------------------------------
+
+_POOLS: dict[str, dict[str, list[str]]] = {
+    "hi": {
+        "titles": [
+            "{short} — पूरा सच",
+            "{short}: जो आपको पता होना चाहिए",
+            "{topic} का छिपा हुआ सच",
+            "इस एक बात से {topic} बदल जाएगा",
+            "30 दिन में {topic} बदलने का तरीका",
+            "{topic} में सबसे बड़ी गलती",
+            "जो कोई {topic} के बारे में नहीं बताता",
+            "{topic}: शुरू करने से पहले यह देखिए",
+            "एक छोटा कदम, {topic} में बड़ा बदलाव",
+            "{topic} का वह सबक जो देर से समझ आता है",
+        ],
+        "hooks": [
+            "{angle} — और यही बात ज्यादातर लोग मिस कर देते हैं।",
+            "{angle}। इसके पीछे की वजह आपको चौंका देगी।",
+            "अगर आप {topic} में अटके हैं, तो यह 20 सेकंड आपके लिए है।",
+            "{angle}। लेकिन असली खेल यहीं से शुरू होता है।",
+            "{topic} पर एक कड़वा सच, जो कोई आपको नहीं बताता।",
+            "{angle} — सुनने में आसान, करने में मुश्किल।",
+            "रुकिए। {topic} के बारे में आपको जो पता है, वह अधूरा है।",
+            "{angle}। और इसका सबूत आपके अगले 7 दिन में मिलेगा।",
+            "अगर आपको लगता है {topic} में सिर्फ मेहनत चाहिए, तो यह सुनिए।",
+            "{angle}। यही वह बात है जो नतीजे बदल देती है।",
+        ],
+        "context": [
+            "ज्यादातर लोग {topic} को बड़ा और मुश्किल समझते हैं, इसलिए शुरू ही नहीं करते।",
+            "{topic} में असली अंतर बड़े कदमों से नहीं, रोज के छोटे फैसलों से आता है।",
+            "हम {topic} को एक काम समझते हैं, जबकि यह एक आदत है।",
+            "{topic} में फंसने की सबसे बड़ी वजह साफ योजना का न होना है।",
+            "लोग {topic} पर घंटों सोचते हैं, लेकिन 10 मिनट करते नहीं।",
+            "{topic} का दबाव तब बढ़ता है जब हम दूसरों के नतीजे देखते हैं।",
+            "शुरुआत में {topic} धीमा लगता है, इसलिए ज्यादातर लोग छोड़ देते हैं।",
+            "{topic} में सफल लोग अलग काम नहीं करते, वे वही काम लगातार करते हैं।",
+        ],
+        "mechanism": [
+            "असली तरकीब है: काम को इतना छोटा कर दीजिए कि बहाना न मिले।",
+            "पहले 2 मिनट सबसे जरूरी हैं; शुरू होते ही दिमाग विरोध करना बंद कर देता है।",
+            "अपना माहौल बदलिए; सिर्फ इच्छाशक्ति पर भरोसा करना महंगा पड़ता है।",
+            "एक समय पर एक ही काम; मल्टीटास्किंग {topic} को धीमा कर देती है।",
+            "रोज एक छोटा सबूत बनाइए कि आप बदल रहे हैं।",
+            "जो चीज मापी जाती है, वही सुधरती है — {topic} भी।",
+            "अपने दिन का सबसे ताकदवर 30 मिनट {topic} को दीजिए।",
+            "{topic} को मोटिवेशन से नहीं, टाइमर से चलाइए।",
+        ],
+        "proof": [
+            "एक हफ्ते में फर्क सिर्फ इस बात से दिखेगा कि आपने शुरू किया।",
+            "30 दिन बाद आपकी पहचान बदल जाती है, नतीजे अपने आप पीछे आते हैं।",
+            "जो रोज 10 मिनट देते हैं, वे 6 महीने में उनसे आगे निकल जाते हैं जो कभी-कभी 2 घंटे देते हैं।",
+            "रोज का 1% सुधार साल में 37 गुना बड़ा हो जाता है।",
+            "जो आप आज करते हैं, वही 6 महीने बाद आपका डिफॉल्ट बन जाता है।",
+            "सबसे बड़ा सबूत वह दिन है जब मन नहीं था, फिर भी आपने किया।",
+        ],
+        "action": [
+            "आज बस 2 मिनट का टाइमर लगाइए और शुरू कर दीजिए।",
+            "अपने फोन में एक रिमाइंडर बनाइए — समय और जगह तय कीजिए।",
+            "कल से नहीं, अभी एक छोटा कदम लीजिए।",
+            "जो चीज आपको रोकती है, उसे 20 सेकंड दूर रख दीजिए।",
+            "आज एक काम पूरा कीजिए, चाहे वह 5 मिनट का ही हो।",
+            "अपने काम का एक सबूत बनाइए — फोटो, नोट या टिक मार्क।",
+            "इस हफ्ते सिर्फ एक चीज पर फोकस कीजिए।",
+            "दिन के आखिर में खुद से पूछिए: आज क्या बदला?",
+        ],
+        "payoff": [
+            "जब आप ऐसा करते हैं, तो आत्मविश्वास अपने आप बनता है।",
+            "फिर आपको मोटिवेशन का इंतजार नहीं करना पड़ता।",
+            "यही आदत आपको उस शख्स से अलग बनाती है जो सिर्फ सोचता है।",
+            "धीरे-धीरे आपका पूरा दिन बदलने लगता है।",
+            "यही छोटा बदलाव बड़े फैसलों को आसान बना देता है।",
+            "और सबसे अच्छी बात — यह किसी की परमिशन पर नहीं रुकता।",
+        ],
+        "cta": [
+            "इसे सेव कीजिए और उस इंसान को भेजिए जिसे यह सुनने की जरूरत है।",
+            "फॉलो कीजिए, अगली रील में इसका अगला कदम मिलेगा।",
+            "कमेंट में लिखिए: आप आज कौन सा एक कदम लेंगे?",
+            "अगर यह बात जमी हो, तो सेव करके कल फिर देखिए।",
+            "अपने दोस्त को टैग कीजिए जो हमेशा कल से शुरू करता है।",
+            "फॉलो करें — रोज एक छोटा बदलाव, बड़ा नतीजा।",
+            "सेव कीजिए, वरना यह रील दोबारा नहीं मिलेगी।",
+            "कमेंट में 'START' लिखिए और आज शुरू कीजिए।",
+            "इसे उस दोस्त को भेजिए जो इस वक्त हिम्मत ढूंढ रहा है।",
+            "अगली बार जब मन हारे, यह रील फिर देखिए।",
+        ],
+        "captions": [
+            "{title}\n\n{angle}\n\nइसे सेव कीजिए और आगे भेजिए।",
+            "{angle}\n\nआपका अनुभव क्या है? कमेंट में बताइए।",
+            "{title}\n\n{angle}\n\nफॉलो करें — रोज एक काम की बात।",
+            "छोटा कदम, बड़ा बदलाव। {angle}",
+            "यह रील उस इंसान के लिए है जो {topic} में अटका हुआ है।",
+            "{angle}\n\nसेव करें, क्योंकि कल फिर यही बहाना मिलेगा।",
+        ],
+    },
+    "en": {
+        "titles": [
+            "{short} — the full truth",
+            "{short}: what you need to know",
+            "The hidden truth about {topic}",
+            "This one change fixes {topic}",
+            "What 30 days of {topic} actually changes",
+            "The biggest {topic} mistake",
+            "What nobody tells you about {topic}",
+            "{topic}: watch this before you start",
+            "One small step, one big {topic} shift",
+            "The {topic} lesson everyone learns too late",
+        ],
+        "hooks": [
+            "{angle} — and almost everyone misses this.",
+            "{angle}. The reason will surprise you.",
+            "If you are stuck with {topic}, this next 20 seconds is for you.",
+            "{angle}. But the real game starts here.",
+            "One uncomfortable truth about {topic} nobody tells you.",
+            "{angle} — easy to hear, hard to do.",
+            "Stop. What you think you know about {topic} is incomplete.",
+            "{angle}. And you can prove it in the next 7 days.",
+            "If you think {topic} is only about hard work, listen to this.",
+            "{angle}. This is the part that changes the result.",
+        ],
+        "context": [
+            "Most people treat {topic} as a big, difficult project, so they never start.",
+            "The real difference in {topic} comes from small daily decisions, not giant leaps.",
+            "We treat {topic} like a task when it is actually a habit.",
+            "The biggest reason people get stuck in {topic} is a missing, simple plan.",
+            "People spend hours thinking about {topic} and ten minutes doing it.",
+            "The pressure around {topic} grows when you watch everyone else's results.",
+            "{topic} feels slow at the start, so most people quit too early.",
+            "People who win at {topic} do not do different work; they repeat the same work.",
+        ],
+        "mechanism": [
+            "The trick is to make the task so small that your brain cannot find an excuse.",
+            "The first two minutes matter most; once you start, resistance drops.",
+            "Change the room, not just your willpower. Environment beats intention.",
+            "One task at a time. Multitasking makes {topic} slower, not faster.",
+            "Create one small piece of proof every day that you are changing.",
+            "What gets measured gets better, and {topic} is no exception.",
+            "Give {topic} your strongest 30 minutes, not your leftover energy.",
+            "Use a timer for {topic}, not a burst of motivation.",
+        ],
+        "proof": [
+            "In one week the only difference you need is that you started.",
+            "After 30 days your identity changes, and the results follow.",
+            "Ten minutes daily beats two hours occasionally within six months.",
+            "A 1% daily improvement compounds to about 37x in a year.",
+            "What you repeat today becomes your default in six months.",
+            "The strongest proof is the day you did it even when you did not feel like it.",
+        ],
+        "action": [
+            "Set a two-minute timer today and start before you feel ready.",
+            "Put one reminder in your phone and decide the time and place.",
+            "Do one small step now, not tomorrow.",
+            "Move the thing that distracts you twenty seconds farther away.",
+            "Finish one tiny task today, even if it takes five minutes.",
+            "Create one piece of evidence today: a note, a photo, a tick mark.",
+            "Focus on one thing this week, not five.",
+            "At the end of the day ask: what changed because of me?",
+        ],
+        "payoff": [
+            "When you do this, confidence builds without you chasing it.",
+            "You stop waiting for motivation to arrive.",
+            "This is the habit that separates you from the person who only plans.",
+            "Slowly, your whole day starts to change.",
+            "The result shows up in your work and in how you carry yourself.",
+            "And the best part: it does not need anyone's permission.",
+        ],
+        "cta": [
+            "Save this and send it to someone who needs it today.",
+            "Follow for the next step in this series.",
+            "Comment one action you will take today.",
+            "Save it and come back tomorrow when the excuse returns.",
+            "Tag the friend who always starts tomorrow.",
+            "Follow for one small change and one big result every day.",
+            "Save this before the algorithm hides it.",
+            "Comment START and begin today.",
+            "Send this to the friend who is quietly losing hope.",
+            "Watch this again the next time you feel like quitting.",
+        ],
+        "captions": [
+            "{title}\n\n{angle}\n\nSave this and share it with someone who needs it.",
+            "{angle}\n\nWhat has worked for you? Comment below.",
+            "{title}\n\n{angle}\n\nFollow for one useful idea a day.",
+            "Small step, big shift. {angle}",
+            "This one is for anyone stuck with {topic}.",
+            "{angle}\n\nSave it now, because tomorrow the excuse will be louder.",
+        ],
+    },
+    "hinglish": {
+        "titles": [
+            "{short} — poora sach",
+            "{short}: jo aapko pata hona chahiye",
+            "{topic} ka chhipa hua sach",
+            "Is ek baat se {topic} badal jayega",
+            "30 din mein {topic} badalne ka tarika",
+            "{topic} mein sabse badi galti",
+            "Jo koi {topic} ke baare mein nahi batata",
+            "{topic}: shuru karne se pehle yeh dekhiye",
+            "Ek chhota kadam, {topic} mein bada badlav",
+            "{topic} ka woh sabak jo der se samajh aata hai",
+        ],
+        "hooks": [
+            "{angle} — aur yahi baat log miss kar dete hain.",
+            "{angle}. Iske peeche ki wajah aapko chauka degi.",
+            "Agar aap {topic} mein atke ho, toh yeh 20 second aapke liye hai.",
+            "{angle}. Lekin asli game yahin se shuru hota hai.",
+            "{topic} par ek kadwa sach, jo koi nahi batata.",
+            "{angle} — sunne mein easy, karne mein mushkil.",
+            "Rukiye. {topic} ke baare mein aapka knowledge adhura hai.",
+            "{angle}. Aur iska proof aapko agle 7 din mein milega.",
+            "Agar lagta hai {topic} mein sirf mehnat chahiye, toh yeh suniye.",
+            "{angle}. Yahi woh baat hai jo result badal deti hai.",
+        ],
+        "context": [
+            "Zyadatar log {topic} ko bada aur mushkil samajhte hain, isliye shuru hi nahi karte.",
+            "{topic} mein asli difference bade kadmon se nahi, roz ke chhote decisions se aata hai.",
+            "Hum {topic} ko ek task samajhte hain, jabki yeh ek habit hai.",
+            "{topic} mein atakne ki sabse badi wajah clear plan ka na hona hai.",
+            "Log {topic} par ghante sochte hain, lekin 10 minute karte nahi.",
+            "{topic} ka pressure tab badhta hai jab hum doosron ke results dekhte hain.",
+            "Shuruaat mein {topic} slow lagta hai, isliye log jaldi chhod dete hain.",
+            "{topic} mein jeetne wale alag kaam nahi karte, wahi kaam repeat karte hain.",
+        ],
+        "mechanism": [
+            "Asli trick hai: task ko itna chhota kar do ki bahana na mile.",
+            "Pehle 2 minute sabse important hain; shuru hote hi dimaag resist karna band kar deta hai.",
+            "Room badlo, sirf willpower par bharosa mat karo. Environment intention se strong hai.",
+            "Ek time par ek kaam. Multitasking {topic} ko slow kar deti hai.",
+            "Roz ek chhota proof banao ki aap badal rahe ho.",
+            "Jo measure hota hai wahi improve hota hai — {topic} bhi.",
+            "Din ke sabse strong 30 minute {topic} ko do, leftover energy nahi.",
+            "{topic} ko motivation se nahi, timer se chalao.",
+        ],
+        "proof": [
+            "Ek hafte mein farq sirf is baat se dikhega ki aapne shuru kiya.",
+            "30 din baad identity badalti hai, results apne aap peeche aate hain.",
+            "Roz 10 minute, kabhi-kabhi 2 ghante se 6 mahine mein aage nikal jata hai.",
+            "Roz ka 1% improvement saal mein lagbhag 37x ban jata hai.",
+            "Jo aaj repeat karte ho, wahi 6 mahine baad default ban jata hai.",
+            "Sabse bada proof woh din hai jab mann nahi tha, phir bhi kiya.",
+        ],
+        "action": [
+            "Aaj bas 2 minute ka timer lagao aur shuru kar do.",
+            "Phone mein reminder banao — time aur jagah fix karo.",
+            "Kal se nahi, abhi ek chhota kadam lo.",
+            "Jo cheez rok rahi hai, use 20 second door rakh do.",
+            "Aaj ek kaam poora karo, chahe 5 minute ka hi ho.",
+            "Apne kaam ka proof banao — note, photo ya tick mark.",
+            "Is hafte sirf ek cheez par focus karo.",
+            "Din ke end mein khud se poochho: aaj kya badla?",
+        ],
+        "payoff": [
+            "Jab aap aisa karte ho, confidence apne aap banta hai.",
+            "Phir motivation ka intezaar nahi karna padta.",
+            "Yahi habit aapko us insaan se alag banati hai jo sirf sochta hai.",
+            "Dheere-dheere poora din badalne lagta hai.",
+            "Yahi chhota badlav bade decisions aasaan bana deta hai.",
+            "Aur best part — yeh kisi ki permission par nahi rukta.",
+        ],
+        "cta": [
+            "Ise save karo aur us insaan ko bhejo jise yeh sunna zaroori hai.",
+            "Follow karo, agli reel mein iska next step milega.",
+            "Comment mein likho: aaj kaunsa ek kadam loge?",
+            "Save kar lo, warna kal wahi bahana milega.",
+            "Us dost ko tag karo jo hamesha kal se shuru karta hai.",
+            "Follow for one small change, one big result.",
+            "Save karo, warna algorithm ise chhupa dega.",
+            "Comment START aur aaj shuru karo.",
+            "Ise us dost ko bhejo jo is waqt himmat dhoondh raha hai.",
+            "Agli baar mann hare toh yeh reel phir dekhna.",
+        ],
+        "captions": [
+            "{title}\n\n{angle}\n\nSave karo aur aage bhejo.",
+            "{angle}\n\nAapka experience kya hai? Comment mein batao.",
+            "{title}\n\n{angle}\n\nFollow karo — roz ek kaam ki baat.",
+            "Chhota kadam, bada badlav. {angle}",
+            "Yeh reel us insaan ke liye hai jo {topic} mein atka hai.",
+            "{angle}\n\nSave karo, kyunki kal phir wahi bahana milega.",
+        ],
+    },
+}
+
+
+_PILLAR_TAGS = {
+    "motivation": ["motivation", "selfgrowth", "inspiration", "mindset"],
+    "discipline": ["discipline", "consistency", "selfgrowth", "habits"],
+    "finance": ["finance", "moneytips", "savings", "personalfinance"],
+    "health": ["health", "fitness", "wellness", "healthtips"],
+    "relationships": ["relationships", "love", "dating", "rishta"],
+    "career": ["career", "jobs", "success", "careergrowth"],
+    "confidence": ["confidence", "selfworth", "mindset", "boundaries"],
+    "habits": ["habits", "productivity", "routine", "focus"],
+    "facts": ["facts", "didyouknow", "psychology", "science"],
+    "custom": ["reels", "viral", "selfgrowth"],
+}
+
+
+def _short(text: str, limit: int = 72) -> str:
+    text = _tidy(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].strip()
+    return (cut or text[:limit]).rstrip(".,;:!?")
+
+
+def _hashtags(pillar: str, topic: str, niche: str,
+              key: str) -> list[str]:
+    tags = list(_PILLAR_TAGS.get(pillar, _PILLAR_TAGS["custom"]))
+    tags += ["reels", "viral", "shorts"]
+    if key == "hi":
+        tags.append("hindireels")
+    elif key == "hinglish":
+        tags.append("hinglish")
+    for word in re.findall(r"[a-zA-Z]{4,}", topic or niche or ""):
+        low = word.lower()
+        if low not in tags:
+            tags.append(low)
+    out: list[str] = []
+    for tag in tags:
+        tag = re.sub(r"[^a-z0-9]", "", tag.lower())
+        if tag and tag not in out:
+            out.append(tag)
+    return out[:8]
+
+
+def _scene_beats(scenes: int, hook: str, pools: dict[str, list[str]],
+                 rng: random.Random) -> list[str]:
+    def pick(group: str) -> str:
+        return rng.choice(pools[group])
+
+    if scenes <= 3:
+        core = [hook, pick("mechanism"), pick("cta")]
+    elif scenes == 4:
+        core = [hook, pick("context"), pick("action"), pick("cta")]
+    elif scenes == 5:
+        core = [hook, pick("context"), pick("mechanism"),
+                pick("action"), pick("cta")]
+    elif scenes == 6:
+        core = [hook, pick("context"), pick("mechanism"),
+                pick("proof"), pick("action"), pick("cta")]
+    elif scenes == 7:
+        core = [hook, pick("context"), pick("mechanism"),
+                pick("proof"), pick("action"), pick("payoff"), pick("cta")]
+    else:
+        core = [hook, pick("context"), pick("mechanism"),
+                pick("proof"), pick("action"), pick("payoff"), pick("cta")]
+        extra_groups = ["context", "mechanism", "proof", "action", "payoff"]
+        while len(core) < scenes:
+            core.insert(-1, pick(rng.choice(extra_groups)))
+    while len(core) < scenes:
+        core.insert(-1, pick("mechanism"))
+    return core[:scenes]
+
+
+def _template(topic: str, niche: str, scenes: int,
+              language: str = "English", angle: dict | str | None = None,
+              avoid: list[str] | None = None,
+              rng: random.Random | None = None) -> dict:
+    key = language_key(language)
+    pools = _POOLS.get(key) or _POOLS["en"]
+    rng = rng or random.SystemRandom()
+    if isinstance(angle, dict):
+        angle_text = (angle.get("text") or angle.get("angle")
+                      or topic or niche or "this")
+        pillar = angle.get("pillar") or "custom"
+    else:
+        angle_text = str(angle or topic or niche or "this")
+        pillar = "custom"
+    subject = (topic or angle_text or niche or "this").strip()
+    short = _short(angle_text, 72)
+    avoid_list = [str(x) for x in (avoid or []) if str(x).strip()]
+    avoid_low = {x.strip().lower() for x in avoid_list}
+    titles = [t.format(short=short, topic=subject, angle=angle_text)
+              for t in pools["titles"]]
+    hooks = [h.format(angle=angle_text, topic=subject)
+             for h in pools["hooks"]]
+    # Prefer a title and hook that were never used.  This is what guarantees
+    # distinct titles/hooks for the first N reels even when every LLM is down;
+    # once the pools are exhausted exact repeats are allowed again.
+    fresh_titles = [t for t in titles if t.strip().lower() not in avoid_low]
+    fresh_hooks = [h for h in hooks if h.strip().lower() not in avoid_low]
+    title_pool = fresh_titles or titles
+    hook_pool = fresh_hooks or hooks
+    best: dict | None = None
+    best_sim = 2.0
+    for _ in range(40):
+        title = rng.choice(title_pool)
+        hook = rng.choice(hook_pool)
+        beats = _scene_beats(max(3, min(10, int(scenes))), hook, pools, rng)
+        # Fill placeholders in the beat pools.
+        beats = [b.format(topic=subject, angle=angle_text) for b in beats]
+        narration = " ".join(beats)
+        sim = max_similarity(f"{title} {hook}", avoid_list)
+        if title.strip().lower() in avoid_low or hook.strip().lower() in avoid_low:
+            sim = 1.0
+        if sim < best_sim:
+            best_sim = sim
+            picked = {
+                "title": title[:120],
+                "hook": hook[:200],
+                "scenes": [
+                    {
+                        "narration": b[:600],
+                        "image_prompt": (
+                            f"cinematic vertical 9:16 photo illustrating "
+                            f"{_short(angle_text, 120)}, Indian setting, "
+                            f"dramatic natural light, realistic, no text, "
+                            f"no logos")[:500],
+                        "on_screen": " ".join(b.split()[:6])[:80],
+                    }
+                    for b in beats
+                ],
+                "caption": rng.choice(pools["captions"]).format(
+                    title=title, angle=angle_text, topic=subject)[:600],
+                "hashtags": _hashtags(pillar, subject, niche, key),
+                "provider": "template",
+                "similarity": round(sim, 3),
+            }
+            best = picked
+        if sim <= 0.45:
+            break
+    best = best or {
+        "title": short[:120] or "A fresh reel",
+        "hook": angle_text[:200],
+        "scenes": [{"narration": angle_text, "image_prompt": angle_text,
+                    "on_screen": _short(angle_text, 60)}] * max(3, scenes),
+        "caption": angle_text[:600],
+        "hashtags": _hashtags(pillar, subject, niche, key),
+        "provider": "template",
+        "similarity": best_sim if best_sim < 2 else 0.0,
+    }
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Normalisation and public entrypoint
+# ---------------------------------------------------------------------------
+
+def _normalize(data: dict, topic: str, niche: str, scenes: int,
+               seconds: int) -> dict:
+    title = _tidy(data.get("title") or topic or niche)[:120]
+    hook = _tidy(data.get("hook") or "")
+    raw_scenes = data.get("scenes")
+    if not isinstance(raw_scenes, list):
+        raise ValueError("scenes missing")
+    out_scenes: list[dict] = []
+    for s in raw_scenes[:12]:
+        if not isinstance(s, dict):
+            continue
+        narration = _tidy(s.get("narration") or "")
+        if not narration:
+            continue
+        on_screen = _tidy(s.get("on_screen") or "")
+        if not on_screen:
+            on_screen = " ".join(narration.split()[:6])
+        out_scenes.append({
+            "narration": narration[:600],
+            "image_prompt": _tidy(s.get("image_prompt") or
+                                  f"cinematic vertical photo about {topic or niche}")[:500],
+            "on_screen": on_screen[:80],
+        })
+    if len(out_scenes) < 3:
+        raise ValueError("too few usable scenes")
+    if not hook:
+        hook = out_scenes[0]["narration"].split(".")[0][:120]
+    tags = data.get("hashtags")
+    if isinstance(tags, str):
+        tags = re.split(r"[,\s]+", tags)
+    if not isinstance(tags, list):
+        tags = []
+    tags = [_tidy(t).lstrip("#").strip().lower() for t in tags
+            if str(t).strip()][:8]
+    if not tags:
+        tags = ["facts", "didyouknow", "shorts", "reels", "viral"]
+    return {
+        "title": title,
+        "hook": hook[:200],
+        "scenes": out_scenes[:max(3, min(10, scenes))],
+        "caption": _tidy(data.get("caption") or "")[:600],
+        "hashtags": tags,
+        "provider": "",
+    }
+
+
+def _angle_fields(got: dict, angle: dict, candidate: dict,
+                  angle_text: str) -> None:
+    got["angle_id"] = str(angle.get("id") or "")[:128]
+    got["angle_pillar"] = str(angle.get("pillar") or "")[:32]
+    got["angle"] = str(candidate.get("angle") or angle_text or "")[:240]
+    got["angle_text"] = str(angle_text or "")[:240]
+    got["angle_archetype"] = str(candidate.get("archetype")
+                                  or angle.get("archetype") or "")[:32]
+    got["angle_emotion"] = str(candidate.get("emotion")
+                               or angle.get("emotion") or "")[:32]
+    got["angle_audience"] = str(candidate.get("audience")
+                                or angle.get("audience") or "")[:64]
+
+
+async def write_script(topic: str = "", niche: str = "",
+                       language: str = "English", scenes: int = 6,
+                       seconds: int = 35,
+                       seeds: list[str] | None = None,
+                       feedback: str = "", settings=None,
+                       angle: dict | str | None = None,
+                       avoid: list[str] | None = None) -> dict:
+    s = settings or get_settings()
+    scenes = max(3, min(10, int(scenes or s.FACELESS_SCENES)))
+    seconds = max(15, min(90, int(seconds or s.FACELESS_TARGET_SECONDS)))
+    key = language_key(language)
+    angle_dict = angle if isinstance(angle, dict) else {}
+    angle_text = (angle_dict.get("text")
+                  or (angle if isinstance(angle, str) else "")
+                  or topic or niche or "")
+    avoid_list = [str(x).strip()[:240] for x in (avoid or [])
+                  if str(x).strip()][:40]
+    avoid_low = {x.strip().lower() for x in avoid_list}
+    rng = random.SystemRandom()
+
+    # Step A: ideate 8 specific executions of the chosen angle.  If the LLM
+    # chain is down we still have the bank angle, so this is optional.
+    candidate: dict | None = None
+    ideation_provider = ""
+    last_err = ""
+    if bool(getattr(s, "FACELESS_IDEATION_ENABLED", True)):
+        candidate, ideation_provider, last_err = await _ideate(
+            topic, niche or s.FACELESS_DEFAULT_NICHE, language, angle_text,
+            avoid_list, s, rng=rng)
+    if candidate is None:
+        candidate = {"angle": angle_text, "title": "", "hook": "",
+                     "archetype": angle_dict.get("archetype", ""),
+                     "emotion": angle_dict.get("emotion", ""),
+                     "audience": angle_dict.get("audience", ""),
+                     "scores": {}, "total": 0.0}
+
+    threshold = max(0.3, min(0.95, _float_setting(
+        s, "FACELESS_DEDUPE_THRESHOLD", 0.55)))
+    retries = max(0, min(3, int(_float_setting(
+        s, "FACELESS_DEDUPE_RETRIES", 2))))
+    best: dict | None = None
+    best_sim = 2.0
+    attempts = 0
+    for _ in range(1 + retries):
+        prompt = _script_prompt(
+            topic, niche or s.FACELESS_DEFAULT_NICHE, language, scenes,
+            seconds, seeds, feedback, angle_text, candidate, avoid_list)
+        text, provider, err = await _run_chain(
+            prompt, s,
+            temperature=_float_setting(s, "FACELESS_SCRIPT_TEMPERATURE", 0.75),
+            max_tokens=2800, json_mode=True)
+        attempts += 1
+        if not text:
+            last_err = err or last_err
+            break
+        try:
+            got = _normalize(_parse(text), topic, niche, scenes, seconds)
+        except Exception as exc:
+            last_err = f"{provider}: bad script JSON: {str(exc)[:160]}"
+            continue
+        got["provider"] = provider
+        _angle_fields(got, angle_dict, candidate, angle_text)
+        probe = f"{got['title']} {got['hook']} {got['scenes'][0]['narration'][:140]}"
+        sim = max_similarity(probe, avoid_list)
+        if (got["title"].strip().lower() in avoid_low
+                or got["hook"].strip().lower() in avoid_low):
+            sim = 1.0
+        got["similarity"] = round(sim, 3)
+        got["attempts"] = attempts
+        if sim < best_sim:
+            best, best_sim = got, sim
+        if sim <= threshold:
+            best = got
+            break
+
+    if best is not None and best_sim <= threshold:
+        best["ideation_provider"] = ideation_provider
+        best["fallback_reason"] = last_err if last_err else ""
+        return best
+
+    # Step C: randomized local template.  Compare it with the least-similar
+    # LLM attempt so a repeated hook never wins just because it is prettier.
+    template = _template(topic, niche or s.FACELESS_DEFAULT_NICHE, scenes,
+                         language, angle=angle_dict or angle_text,
+                         avoid=avoid_list, rng=rng)
+    template["provider"] = "template"
+    template["ideation_provider"] = ideation_provider
+    template["attempts"] = attempts
+    template["similarity"] = round(float(template.get("similarity") or 0), 3)
+    _angle_fields(template, angle_dict, candidate, angle_text)
+    if best is not None and best_sim <= float(template["similarity"]):
+        best["ideation_provider"] = ideation_provider
+        best["fallback_reason"] = last_err or (
+            f"similarity {best_sim:.2f}")
+        return best
+    template["fallback_reason"] = last_err or "local template"
+    return template
+
+
+# Keep these helpers importable for tests and other modules.
+__all__ = ["write_script", "pick_angle"]

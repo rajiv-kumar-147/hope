@@ -5,6 +5,8 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.helpers import generate_video
+
 os.environ["SKIP_SCHEDULER"] = "True"
 
 
@@ -31,13 +33,17 @@ def client(tmp_path, monkeypatch):
     dbmod._SessionFactory = None
 
 
+def _approve(client, clip_id: str) -> None:
+    r = client.post(f"/api/clips/{clip_id}/approve",
+                    json={"user_id": "tester"}).json()
+    assert r["success"] is True, r
+
+
 def _packaged_clip(client) -> str:
     pr = client.post("/api/prompts/enhance", json={
         "raw": "sci-fi trailer breakdown", "style": "Cinematic"}).json()
     pid = pr["data"]["prompt"]["id"]
-    vid = client.post("/api/videos/generate",
-                      json={"prompt_id": pid, "duration": 10}).json(
-                      )["data"]["result"]["master_video_id"]
+    vid = generate_video(client, prompt_id=pid, duration=10)
     cid = client.post("/api/clips/generate",
                       json={"master_video_id": vid, "count": 1}).json(
                       )["data"]["result"]["clip_ids"][0]
@@ -68,6 +74,131 @@ def test_factory_registers_all_platforms():
         pass
 
 
+def test_facebook_routes_long_clips_to_videos():
+    import asyncio
+
+    from app.infrastructure.publishers.base import ClipPayload
+    from app.infrastructure.publishers.facebook import FacebookUploader
+
+    async def run():
+        up = FacebookUploader("page", "token", reels=True,
+                              reels_fallback=False, long_video_seconds=90)
+        calls = []
+
+        async def reel(clip, path, caption):
+            calls.append(("reel", clip.duration_seconds))
+            return "reel-id"
+
+        async def video(clip, path, caption):
+            calls.append(("video", clip.duration_seconds))
+            return "video-id"
+
+        up._upload_reel = reel
+        up._upload_video = video
+        short = ClipPayload("c1", "t", "", [], "/media/a.mp4",
+                            duration_seconds=60)
+        long = ClipPayload("c2", "t", "", [], "/media/b.mp4",
+                           duration_seconds=901)
+        assert await up._do_upload(short, "x") == "reel-id"
+        assert up.last_was_video is False
+        assert await up._do_upload(long, "x") == "video-id"
+        assert up.last_was_video is True
+        assert calls == [("reel", 60), ("video", 901)]
+
+    asyncio.run(run())
+
+
+def test_facebook_large_video_uses_resumable_chunks(tmp_path, monkeypatch):
+    """A 100+ MB part must not be sent as one multipart POST (HTTP 413)."""
+    import asyncio
+
+    from app.infrastructure.publishers import facebook as fb
+    from app.infrastructure.publishers.base import ClipPayload
+
+    total = fb._UPLOAD_CHUNK * 2 + 123
+    path = tmp_path / "part.mp4"
+    path.write_bytes(b"x" * total)
+    calls = []
+
+    class Resp:
+        def __init__(self, payload):
+            self._payload = payload
+            self.status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, files=None, headers=None,
+                       content=None):
+            phase = (data or {}).get("upload_phase")
+            calls.append(phase)
+            if phase == "start":
+                return Resp({"video_id": "video-123",
+                             "upload_session_id": "sess",
+                             "start_offset": 0,
+                             "end_offset": fb._UPLOAD_CHUNK})
+            if phase == "transfer":
+                offset = int(data["start_offset"])
+                assert files and "video_file_chunk" in files
+                nxt = offset + len(files["video_file_chunk"][1])
+                return Resp({"success": True, "start_offset": nxt,
+                             "end_offset": min(nxt + fb._UPLOAD_CHUNK, total)})
+            if phase == "finish":
+                # Real Graph API returns only success here; the id came from
+                # the start phase.
+                return Resp({"success": True})
+            raise AssertionError(f"unexpected phase {phase}")
+
+    monkeypatch.setattr(fb.httpx, "AsyncClient", FakeClient)
+    async def run():
+        up = fb.FacebookUploader("page", "token")
+        clip = ClipPayload("c1", "Part", "desc", [], "/media/part.mp4",
+                           duration_seconds=900)
+        return await up._upload_video(clip, str(path), "caption")
+
+    assert asyncio.run(run()) == "video-123"
+    assert calls[0] == "start"
+    assert calls[-1] == "finish"
+    assert calls.count("transfer") >= 2  # no single-shot multipart upload
+
+
+def test_facebook_post_urls_match_reel_or_video_route(monkeypatch):
+    from app.application.usecases.workflow import facebook_is_video, post_url
+    from app.core.config import get_settings
+
+    s = get_settings()
+    monkeypatch.setattr(s, "FACEBOOK_PAGE_ID", "1456876480833672", raising=False)
+    monkeypatch.setattr(s, "FACEBOOK_REELS", True, raising=False)
+    monkeypatch.setattr(s, "FACEBOOK_LONG_VIDEO_SECONDS", 90, raising=False)
+
+    assert post_url("facebook", "1447921373979824") == (
+        "https://www.facebook.com/reel/1447921373979824/")
+    assert post_url("facebook", "123456", is_video=True) == (
+        "https://www.facebook.com/1456876480833672/videos/123456/")
+    assert post_url("facebook", "1456876480833672_123456", is_video=True) == (
+        "https://www.facebook.com/1456876480833672/videos/123456/")
+    assert facebook_is_video(60) is False
+    assert facebook_is_video(901) is True
+
+    monkeypatch.setattr(s, "FACEBOOK_REELS", False, raising=False)
+    assert facebook_is_video(10) is True
+    assert post_url("facebook", "789", is_video=True) == (
+        "https://www.facebook.com/1456876480833672/videos/789/")
+
+
 def test_youtube_body_is_multipart_related():
     from app.infrastructure.publishers.youtube import build_multipart_related
 
@@ -85,6 +216,7 @@ def test_telegram_dry_run_and_real_needs_config(client):
         "clip_ids": [cid], "platforms": ["telegram"], "dry_run": True}).json()
     assert dry["success"] is True, dry
     assert dry["data"]["posts"][0]["status"] == "done"
+    _approve(client, cid)
     real = client.post("/api/publish", json={
         "clip_ids": [cid], "platforms": ["telegram"]}).json()
     assert real["success"] is True
@@ -95,6 +227,7 @@ def test_telegram_dry_run_and_real_needs_config(client):
 
 def test_real_without_tokens_fails_cleanly_then_dead(client):
     cid = _packaged_clip(client)
+    _approve(client, cid)
     r = client.post("/api/publish", json={
         "clip_ids": [cid], "platforms": ["youtube"]}).json()
     assert r["success"] is True
@@ -131,9 +264,7 @@ def test_real_without_tokens_fails_cleanly_then_dead(client):
 def test_unpackaged_clip_rejected_and_bad_platform(client):
     pr = client.post("/api/prompts/enhance", json={"raw": "x" * 10}).json()
     pid = pr["data"]["prompt"]["id"]
-    vid = client.post("/api/videos/generate",
-                      json={"prompt_id": pid, "duration": 10}).json(
-                      )["data"]["result"]["master_video_id"]
+    vid = generate_video(client, prompt_id=pid, duration=10)
     cid = client.post("/api/clips/generate",
                       json={"master_video_id": vid, "count": 1}).json(
                       )["data"]["result"]["clip_ids"][0]
@@ -163,6 +294,29 @@ def test_schedule_best_and_cancel(client):
     assert cancelled["data"]["status"] == "cancelled"
     # Cancelling again fails (not queued anymore)
     assert client.delete(f"/api/posts/{pid}").json()["success"] is False
+
+
+def test_real_publish_requires_approval(client):
+    cid = _packaged_clip(client)
+    r = client.post("/api/publish", json={
+        "clip_ids": [cid], "platforms": ["youtube"]}).json()
+    assert r["success"] is False
+    assert "clip not approved" in (r["error"]["message"])
+    # Telegram/web approval unblocks the same clip for real upload.
+    _approve(client, cid)
+    again = client.post("/api/publish", json={
+        "clip_ids": [cid], "platforms": ["youtube"]}).json()
+    assert again["success"] is True
+    assert "clip not approved" not in (again["data"]["posts"][0]["error"] or "")
+
+
+def test_approve_is_idempotent(client):
+    cid = _packaged_clip(client)
+    first = client.post(f"/api/clips/{cid}/approve", json={}).json()
+    second = client.post(f"/api/clips/{cid}/approve", json={}).json()
+    assert first["success"] is True and second["success"] is True
+    assert first["data"]["state"] == second["data"]["state"] == "APPROVED"
+    assert first["data"]["approved_at"] == second["data"]["approved_at"]
 
 
 def test_publish_all_five_platforms(client):

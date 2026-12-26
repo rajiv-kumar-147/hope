@@ -19,6 +19,7 @@
 - Social platform OAuth tokens (YouTube, TikTok, Meta) when publishing live
 
 ## Done log (last 5)
+- 2026-12-11: Reel variety deployed `a780737` — 72-angle bank, 60 custom variants/topic, 30/45-day angle cooldown, `reel_ideas` memory, 8-candidate ideation, similarity gate, randomised template fallback, `/reel` angle card + `/reels`; 10-run no-repeat tests pass.
 - 2026-10-04: Supabase S3 storage connected & verified (public HTTP 200 upload/read), TMDB verified (HTTP 200)
 - 2026-10-04: Full repo audit & fixes (TG_API_ID, Dockerfile, publish 5-plat, FFmpeg, packaging, temp cleanups; 38 tests passed)
 - 2026-09-23: Week 1 fix (paths/tests/env) verified

@@ -16,7 +16,12 @@ def create(platform: str) -> BasePublisher:
     s = get_settings()
     name = (platform or "").lower()
     if name == "facebook":
-        return FacebookUploader(s.FACEBOOK_PAGE_ID, s.FACEBOOK_PAGE_TOKEN)
+        return FacebookUploader(
+            s.FACEBOOK_PAGE_ID, s.FACEBOOK_PAGE_TOKEN,
+            reels=getattr(s, "FACEBOOK_REELS", True),
+            reels_fallback=getattr(s, "FACEBOOK_REELS_FALLBACK", False),
+            long_video_seconds=getattr(
+                s, "FACEBOOK_LONG_VIDEO_SECONDS", 90))
     if name == "instagram":
         return InstagramUploader(s.INSTAGRAM_USER_ID, s.INSTAGRAM_ACCESS_TOKEN)
     if name == "youtube":

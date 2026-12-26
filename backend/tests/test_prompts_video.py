@@ -5,6 +5,8 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.helpers import generate_video
+
 os.environ["SKIP_SCHEDULER"] = "True"
 
 
@@ -60,7 +62,7 @@ def test_enhance_empty_rejected(client):
     assert r.json()["success"] is False
 
 
-def test_generate_video_end_to_end(client):
+def test_generate_video_queues_job(client):
     pr = client.post("/api/prompts/enhance", json={
         "raw": "sci-fi city flyover at dusk", "style": "Cinematic"}).json()
     pid = pr["data"]["prompt"]["id"]
@@ -69,13 +71,25 @@ def test_generate_video_end_to_end(client):
     assert g.status_code == 200
     job = g.json()
     assert job["success"] is True
-    assert job["data"]["status"] == "done"
-    vid = job["data"]["result"]["master_video_id"]
-    v_url = job["data"]["result"]["video_url"]
-    assert v_url.startswith("/media/") or v_url.startswith("http")
-    got = client.get(f"/api/videos/{vid}")
-    assert got.json()["success"] is True
-    assert got.json()["data"]["prompt_id"] == pid
+    # Paid models must never block the request: the response is a queued job.
+    assert job["data"]["status"] in ("queued", "running", "done")
+    assert job["data"]["poll"] == f"/api/videos/jobs/{job['data']['id']}"
+    polled = client.get(job["data"]["poll"]).json()
+    assert polled["success"] is True
+    assert polled["data"]["id"] == job["data"]["id"]
+
+
+def test_generate_video_end_to_end(client):
+    pr = client.post("/api/prompts/enhance", json={
+        "raw": "sci-fi city flyover at dusk", "style": "Cinematic"}).json()
+    pid = pr["data"]["prompt"]["id"]
+    vid = generate_video(
+        client, prompt_id=pid, provider="auto", duration=5, ratio="9:16")
+    got = client.get(f"/api/videos/{vid}").json()
+    assert got["success"] is True
+    assert got["data"]["prompt_id"] == pid
+    url = got["data"]["s3_url"]
+    assert url.startswith("/media/") or url.startswith("http")
 
 
 def test_generate_bad_prompt(client):

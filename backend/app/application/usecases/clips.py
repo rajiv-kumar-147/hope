@@ -4,6 +4,7 @@ V1 synchronous, 1 clip at a time, max 5 per request (free-tier safe).
 Job checkpoints per clip (clip_i_of_n) so a restart resumes, never restarts.
 """
 
+import asyncio
 import shutil
 import tempfile
 from datetime import datetime
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
+from app.core.db import get_session_factory, run_with_db_keepalive
 from app.core.storage import Storage
 from app.infrastructure.clippers import ffmpeg_clipper
 from app.infrastructure.clippers.factory import ClipperFactory
@@ -36,10 +38,22 @@ class ClipsUseCase:
                        ratio: str = "9:16",
                        strategy: str = "auto",
                        thumbnail_text: str = "",
+                       subtitles: bool = False,
+                       subtitle_lang: str = "hinglish",
+                       outro_text: str = "",
+                       feedback: str = "",
+                       context: str = "",
+                       start_at: float = 0.0,
+                       end_card_lines: list[str] | None = None,
+                       end_card_seconds: float = 3.0,
+                       hook_text: str = "",
+                       thumbnail_style: str = "",
+                       ensure_approval: bool = True,
+                       require_audible: bool = False,
                        user_id: str = "local") -> Job:
         count = max(1, min(10, int(count or 3)))  # up to 10 clips per request
-        min_l = max(3, min(600, int(min_len or 5)))
-        max_l = max(min_l, min(600, int(max_len or 15)))
+        min_l = max(3, min(900, int(min_len or 5)))
+        max_l = max(min_l, min(900, int(max_len or 15)))
         clip_len = int((min_l + max_l) / 2)
         ratio = ratio if ratio in ("16:9", "9:16", "1:1") else "9:16"
 
@@ -52,83 +66,227 @@ class ClipsUseCase:
                 mv = MasterVideo(
                     id=src_row.id,
                     user_id=src_row.user_id,
+                    source_id=src_row.id,
                     prompt_id="",
                     s3_url=src_row.video_url,
                     duration=0,
-                    provider=src_row.type or "source",
+                    status="done",
                 )
                 db.add(mv)
                 await db.commit()
                 await db.refresh(mv)
             else:
-                raise ValueError("master video or source not found")
+                # Reels are cut from an already-cut long movie part. Reuse
+                # the clip's id as the synthetic master id so the reel can be
+                # listed with GET /clips?master_video_id=<long clip id>.
+                clip_row = (await db.execute(
+                    select(Clip).where(Clip.id == master_video_id))).scalars().first()
+                if clip_row is None:
+                    raise ValueError("master video or source not found")
+                duration = max(1.0, float(
+                    (clip_row.end or 0.0) - (clip_row.start or 0.0)))
+                mv = MasterVideo(
+                    id=clip_row.id, user_id=clip_row.user_id, source_id="",
+                    trend_id="", prompt_id="", s3_url=clip_row.s3_url,
+                    duration=int(round(duration)), status="done")
+                db.add(mv)
+                await db.commit()
+                await db.refresh(mv)
 
         job = Job(user_id=user_id, type="clip_generate", status="running", progress=5,
                   payload={"master_video_id": master_video_id, "count": count,
-                           "clip_len": clip_len, "ratio": ratio, "strategy": strategy},
+                           "clip_len": clip_len, "ratio": ratio, "strategy": strategy,
+                           "subtitles": subtitles, "subtitle_lang": subtitle_lang},
                   checkpoint="loading")
         db.add(job)
         await db.commit()
         await db.refresh(job)
         src_file = ""
         try:
-            src_file = await ffmpeg_clipper.resolve_source_to_file(
-                mv.s3_url, self._storage.local_dir.as_posix()
-                if hasattr(self._storage.local_dir, "as_posix")
-                else str(self._storage.local_dir))
+            src_file = await run_with_db_keepalive(
+                db, ffmpeg_clipper.resolve_source_to_file(
+                    mv.s3_url, self._storage.local_dir.as_posix()
+                    if hasattr(self._storage.local_dir, "as_posix")
+                    else str(self._storage.local_dir)))
             job.checkpoint = "windows"
             duration = ffmpeg_clipper.probe_duration(src_file, mv.duration or 10)
             wins, used = await self._factory.pick_windows(
                 duration=duration, clip_len=float(clip_len), count=count,
-                strategy=strategy, context=mv.id)
+                strategy=strategy,
+                context=(f"Rejection feedback: {feedback}" if feedback
+                         else context or mv.id),
+                start_at=start_at, source_path=src_file)
             job.checkpoint = "cutting"
             clip_ids: list[str] = []
+            subs_used = 0
             for i, w in enumerate(wins):
                 job.progress = 10 + int((i / max(1, len(wins))) * 80)
                 job.checkpoint = f"clip_{i + 1}_of_{len(wins)}"
                 tmp_dir = tempfile.mkdtemp(prefix="hope_clip_")
                 tmp_out = str(Path(tmp_dir) / f"clip_{i}.mp4")
-                cut = ffmpeg_clipper.cut_clip(src_file, w.start, w.end - w.start, tmp_out, ratio=ratio)
+                cut = await run_with_db_keepalive(
+                    db, asyncio.to_thread(
+                        ffmpeg_clipper.cut_clip, src_file, w.start,
+                        w.end - w.start, tmp_out, ratio))
+                # Scroll-stopper: burn the hook over the opening ~2.4s before
+                # subtitles/end card, so the reel's auto-cover frame carries
+                # the headline instead of a random mid-scene frame.
+                if hook_text and cut.get("real"):
+                    hooked = str(Path(tmp_dir) / f"clip_{i}_hook.mp4")
+                    if await run_with_db_keepalive(
+                            db, asyncio.to_thread(
+                                ffmpeg_clipper.add_hook_overlay,
+                                tmp_out, hooked, hook_text, 2.4, ratio)):
+                        tmp_out = hooked
+                if subtitles and cut.get("real"):
+                    try:
+                        from app.core.config import get_settings as _cfg
+                        from app.infrastructure.credentials.runtime import (
+                            api_key as pool_key)
+                        from app.infrastructure.subtitles import groq_whisper
+
+                        key = pool_key("groq", _cfg().GROQ_API_KEY)
+                        audio = str(Path(tmp_dir) / f"clip_{i}.mp3")
+                        if key and await asyncio.to_thread(
+                                ffmpeg_clipper.extract_audio, tmp_out, audio):
+                            if subtitle_lang == "hinglish":
+                                segs = await groq_whisper.transcribe_hinglish(audio, key)
+                            else:
+                                segs = await groq_whisper.transcribe(
+                                    audio, key, translate=(subtitle_lang == "en"),
+                                    language=subtitle_lang)
+                            if segs:
+                                ass = Path(tmp_dir) / f"clip_{i}.ass"
+                                font = "Noto Sans Devanagari" if subtitle_lang == "hi" else "Arial"
+                                ass.write_text(
+                                    groq_whisper.build_ass(segs, font=font),
+                                    encoding="utf-8")
+                                burned = str(Path(tmp_dir) / f"clip_{i}_sub.mp4")
+                                if await run_with_db_keepalive(
+                                        db, asyncio.to_thread(
+                                            ffmpeg_clipper.burn_ass,
+                                            tmp_out, str(ass), burned,
+                                            outro_text=outro_text)):
+                                    tmp_out = burned
+                                    subs_used += 1
+                    except Exception:
+                        pass  # subtitles are best-effort; never fail the clip
+                if end_card_lines and cut.get("real"):
+                    if ratio == "16:9":
+                        card_w, card_h = 1280, 720
+                    elif ratio == "1:1":
+                        card_w, card_h = 720, 720
+                    else:
+                        card_w, card_h = 720, 1280
+                    card_out = str(Path(tmp_dir) / f"clip_{i}_card.mp4")
+                    if not await run_with_db_keepalive(
+                            db, asyncio.to_thread(
+                                ffmpeg_clipper.append_end_card,
+                                tmp_out, card_out, end_card_lines,
+                                end_card_seconds, card_w, card_h)):
+                        # The whole point of this reel is the full-video CTA;
+                        # never publish a version that silently lost it.
+                        raise RuntimeError(
+                            "could not append the WATCH FULL end card")
+                    tmp_out = card_out
+                if require_audible and cut.get("real"):
+                    # Never upload a mute clip/reel for social publishing.
+                    # This checks the encoded file (including any end card)
+                    # before it reaches storage.
+                    from app.infrastructure.reels.ffmpeg_reel import (
+                        _assert_audible)
+
+                    await run_with_db_keepalive(
+                        db, asyncio.to_thread(_assert_audible, tmp_out))
                 url = await self._storage.put_file(f"{job.id}_{i}.mp4", tmp_out,
                                                    content_type="video/mp4")
                 thumb_url = ""
                 if cut.get("real") or ffmpeg_clipper.ffmpeg_available():
                     tmp_th_dir = tempfile.mkdtemp(prefix="hope_th_")
                     tmp_thumb = str(Path(tmp_th_dir) / f"th_{i}.jpg")
-                    th_text = thumbnail_text or f"PART {i + 1} • WATCH TILL END"
-                    got = ffmpeg_clipper.grab_thumbnail(
-                        src_file, (w.start + w.end) / 2, tmp_thumb,
-                        overlay_text=th_text, ratio=ratio)
+                    th_text = thumbnail_text or f"PART {i + 1} | WATCH TILL END"
+                    got = await run_with_db_keepalive(
+                        db, asyncio.to_thread(
+                            ffmpeg_clipper.grab_thumbnail,
+                            src_file, (w.start + w.end) / 2, tmp_thumb,
+                            th_text, ratio,
+                            thumbnail_style or "yellow_outline"))
                     if got and Path(got).is_file():
                         thumb_url = await self._storage.put_file(
                             f"{job.id}_{i}.jpg", got, content_type="image/jpeg")
                     shutil.rmtree(tmp_th_dir, ignore_errors=True)
+                actual_len = float(w.end - w.start)
+                if cut.get("real"):
+                    actual_len = await asyncio.to_thread(
+                        ffmpeg_clipper.probe_duration, tmp_out, actual_len)
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 row = Clip(user_id=user_id, master_video_id=mv.id,
-                           start=w.start, end=w.end, s3_url=url, thumb=thumb_url,
+                           start=w.start, end=w.start + actual_len,
+                           s3_url=url, thumb=thumb_url,
                            title=f"Clip {i + 1} — {w.label}", description="",
                            hashtags="", score=float(w.score), status="draft")
                 db.add(row)
                 await db.commit()
                 await db.refresh(row)
                 clip_ids.append(row.id)
+                if ensure_approval:
+                    try:
+                        from app.application.usecases.workflow import ApprovalUseCase
+
+                        await ApprovalUseCase().ensure(
+                            db, row.id, position=i, state="AWAITING_APPROVAL")
+                    except Exception:
+                        pass  # best-effort; web/telegram can recreate it
             job.status = "done"
             job.progress = 100
             job.checkpoint = "done"
             job.result = {"clip_ids": clip_ids, "strategy": used,
-                          "count": len(clip_ids),
+                          "count": len(clip_ids), "subtitles": subs_used,
+                          "duration": round(float(duration), 2),
+                          "start_at": round(float(start_at or 0), 2),
+                          "windows": [{"start": w.start, "end": w.end,
+                                       "label": w.label, "score": w.score}
+                                      for w in wins],
                           "playable": True}
             job.updated_at = datetime.utcnow()
             await db.commit()
             await db.refresh(job)
+            # Free the original movie after clipping. Retention skips any
+            # source still referenced by an active sequence/workflow, so
+            # `/ai continue` keeps working across parts.
+            try:
+                from app.application.usecases.retention import RetentionUseCase
+
+                source_id = mv.source_id or mv.id
+                if source_id:
+                    await RetentionUseCase(self._storage).sweep_sources(
+                        db, source_ids=[source_id], limit=1)
+            except Exception:
+                pass
             return job
         except Exception as exc:
             job.status = "failed"
             job.checkpoint = "clip_failed"
             job.error = str(exc)[:2000]
             job.updated_at = datetime.utcnow()
-            await db.commit()
-            await db.refresh(job)
+            try:
+                await db.commit()
+                await db.refresh(job)
+            except Exception:
+                # The write that just failed may have taken the connection
+                # with it. Persist the failure through a fresh session so
+                # /status and /retry see it instead of a stuck "running" job.
+                try:
+                    async with get_session_factory()() as fdb:
+                        row = await fdb.get(Job, job.id)
+                        if row is not None:
+                            row.status = "failed"
+                            row.checkpoint = "clip_failed"
+                            row.error = str(exc)[:2000]
+                            row.updated_at = datetime.utcnow()
+                            await fdb.commit()
+                except Exception:
+                    pass
             raise
         finally:
             if src_file and "hope_clip_src_" in src_file:

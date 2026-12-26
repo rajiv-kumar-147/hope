@@ -17,8 +17,12 @@ GENERIC_TAGS = ["viral", "trending", "mustwatch", "cinematic",
                 "shorts", "reels", "fyp", "epic"]
 
 _INSTRUCTION = (
-    "You write viral short-form packaging. Context: {context}. "
-    "Platform: {platform}. Reply with STRICT JSON only, no markdown: "
+    "You are a top short-form growth editor. Context: {context}. "
+    "Platform: {platform}. Write packaging that stops the scroll in the "
+    "first 2 seconds: a curiosity-gap hook with stakes, no spoilers, and "
+    "no generic 'viral clip' wording. The description must make viewers "
+    "want the full video and end with a clear CTA. "
+    "Reply with STRICT JSON only, no markdown: "
     '\'{{"title": "<=100 chars hook>", '
     '"description": "<=250 chars + CTA>", '
     '"hashtags": ["8-12 lowercase tags without #"], '
@@ -50,8 +54,9 @@ def template_package(title: str, context: str = "", platform: str = "youtube") -
     hook = (title or context or "viral moment").strip()
     hook = re.sub(r"\s+", " ", hook)[:70]
     ptitle = f"{hook} \U0001f631 #{PLATFORM_TAG[platform]}"[:100]
-    desc = (f"{hook}. {context[:140]}".strip() + " Follow for daily drops! "
-            "Like + subscribe for more.")[:250]
+    desc = (
+        f"{hook}. Watch till the end. "
+        "Follow for daily drops!")[:250]
     base = re.findall(r"[A-Za-z0-9]+", f"{title} {context}".lower())
     tags = _clean_tags(base, platform)
     while len(tags) < 8:  # guarantee minimum without keys
@@ -61,7 +66,8 @@ def template_package(title: str, context: str = "", platform: str = "youtube") -
             if len(tags) >= 8:
                 break
     return {"title": ptitle, "description": desc, "hashtags": tags[:12],
-            "cta": "Follow for daily drops!", "best_post_time": "18:00",
+            "cta": "Watch till the end",
+            "best_post_time": "18:00",
             "provider": "template"}
 
 
@@ -128,6 +134,8 @@ class Packager:
 
 def build_packager() -> Packager:
     from app.core.config import get_settings
+    from app.infrastructure.credentials.runtime import api_key as pool_key
 
     s = get_settings()
-    return Packager(s.GEMINI_API_KEY, s.GROQ_API_KEY)
+    return Packager(pool_key("gemini", s.GEMINI_API_KEY),
+                    pool_key("groq", s.GROQ_API_KEY))

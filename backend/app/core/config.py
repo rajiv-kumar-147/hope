@@ -83,12 +83,18 @@ class Settings(BaseSettings):
     UPSTASH_REDIS_REST_TOKEN: str = ""
 
     # --- Storage (Cloudflare R2 free 10GB, else local disk) ---
+    STORAGE_BACKEND: str = "auto"  # auto | local | r2
     R2_ENDPOINT: str = ""
     R2_ACCESS_KEY: str = ""
     R2_SECRET_KEY: str = ""
     R2_BUCKET: str = "hope"
     R2_PUBLIC_BASE_URL: str = ""  # e.g. https://pub-xxx.r2.dev
     LOCAL_STORAGE_DIR: str = "./data/media"
+    # Retention: free disk without breaking /ai continue or queued platforms.
+    RETENTION_ENABLED: bool = True
+    RETENTION_INTERVAL_MINUTES: int = 60
+    RETENTION_CLIP_GRACE_HOURS: int = 6
+    RETENTION_ORPHAN_HOURS: int = 48
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
@@ -103,6 +109,29 @@ class Settings(BaseSettings):
     # --- Telegram: own bot/channel (Bot API, free) ---
     TELEGRAM_BOT_TOKEN: str = ""
     TG_MOVIE_CHANNEL: str = ""  # @yourchannel or numeric id; files forwarded here
+    # Control bot: only these Telegram user ids may run commands/approve clips.
+    TELEGRAM_ADMIN_IDS: str = ""  # comma-separated numeric ids
+    TELEGRAM_CONTROL_ENABLED: bool = True  # long-poll getUpdates in the app process
+
+    # --- Approval workflow defaults ---
+    REQUIRE_APPROVAL: bool = True  # real publishes require an APPROVED clip
+    DEFAULT_PLATFORM: str = "facebook"
+    DEFAULT_CLIP_COUNT: int = 3
+    DEFAULT_CLIP_MIN: int = 20
+    DEFAULT_CLIP_MAX: int = 35
+    DEFAULT_SUBTITLE_LANG: str = "hinglish"
+    DEFAULT_SERIES: str = ""
+    FULL_CLIP_URL: str = ""  # optional default full-clip link for captions
+    # Movie -> full parts -> reels. A selected movie is cut into 10-15 min
+    # parts, each part is uploaded first, and a short reel is made from it
+    # with the uploaded part URL in the end card and caption.
+    MOVIE_CLIP_COUNT: int = 3
+    MOVIE_CLIP_MIN: int = 600
+    MOVIE_CLIP_MAX: int = 900
+    MOVIE_REEL_SECONDS: int = 35
+    MOVIE_REELS_ENABLED: bool = True
+    MOVIE_AUTO_UPLOAD: bool = True
+    MOVIE_REEL_END_CARD_SECONDS: float = 3.0
 
     # --- LLM (FREE tiers, enhance prompts/captions; template fallback if blank) ---
     GEMINI_API_KEY: str = ""
@@ -110,9 +139,167 @@ class Settings(BaseSettings):
     # --- Stock video (Pexels free; skipped if blank) ---
     PEXELS_API_KEY: str = ""
 
+    # --- Faceless AI reels: script -> images -> voice -> music -> ffmpeg ---
+    FACELESS_ENABLED: bool = True
+    FACELESS_DEFAULT_NICHE: str = "mind-blowing facts"
+    FACELESS_SCENES: int = 6
+    FACELESS_TARGET_SECONDS: int = 35
+    FACELESS_SPEED: float = 1.0  # default playback speed; feedback can override
+    FACELESS_SFW: bool = True  # strict no-nudity prompts on image providers
+    FACELESS_MAX_DAILY: int = 10
+    # Variety / virality. The angle bank is local; ideation adds one cheap
+    # LLM call and the similarity gate rejects recycled hooks.
+    FACELESS_IDEATION_ENABLED: bool = True
+    FACELESS_IDEATION_CANDIDATES: int = 8
+    FACELESS_RECENT_MEMORY: int = 30
+    FACELESS_ANGLE_COOLDOWN_DAYS: int = 30
+    FACELESS_REJECTED_ANGLE_DAYS: int = 45
+    FACELESS_DEDUPE_THRESHOLD: float = 0.55
+    FACELESS_DEDUPE_RETRIES: int = 2
+    FACELESS_SCRIPT_TEMPERATURE: float = 0.75
+    FACELESS_IDEATION_TEMPERATURE: float = 0.85
+    FACELESS_TOP_P: float = 0.95
+    FACELESS_PRESENCE_PENALTY: float = 0.3
+    FACELESS_TREND_FUSION: bool = True
+    FACELESS_WIDTH: int = 720
+    FACELESS_HEIGHT: int = 1280
+    FACELESS_FPS: int = 30
+    FACELESS_CAPTION_FONT: str = "DejaVu Sans"
+    FACELESS_HINDI_CAPTION_FONT: str = "Nirmala UI"
+    SCRIPT_PROVIDERS: str = "groq,cohere,gemini"
+    IMAGE_PROVIDERS: str = "stability,leonardo,piapi,pollinations,unsplash,pexels"
+    # Text-to-video: best paid model first, free stock/ffmpeg last.
+    VIDEO_PROVIDERS: str = "kling,piapi,replicate,pexels,slideshow"
+    VIDEO_TIMEOUT_SECONDS: int = 600
+    VIDEO_POLL_SECONDS: float = 6.0
+    KLING_MODE: str = "pro"
+    KLING_MODEL: str = "kling-v2-6"
+    KLING_MODEL_FALLBACKS: str = ""
+    PIAPI_KLING_VERSION: str = "2.6"
+    REPLICATE_VIDEO_MODEL: str = "minimax/video-01"
+    REPLICATE_VIDEO_FALLBACKS: str = ""
+    TTS_PROVIDERS: str = "elevenlabs,sarvam"
+    MUSIC_ENABLED: bool = False
+    MUSIC_VOLUME: float = 0.10
+
+    # Script LLMs (all optional; first configured provider wins)
+    COHERE_API_KEY: str = ""
+    CEREBRAS_API_KEY: str = ""
+    GROQ_SCRIPT_MODEL: str = "openai/gpt-oss-120b"
+    GEMINI_SCRIPT_MODEL: str = "gemini-2.0-flash"
+    COHERE_SCRIPT_MODEL: str = "command-r-plus-08-2024"
+    CEREBRAS_SCRIPT_MODEL: str = "gpt-oss-120b"
+
+    # Images
+    STABILITY_API_KEY: str = ""
+    LEONARDO_API_KEY: str = ""
+    LEONARDO_MODEL_ID: str = ""  # required for Leonardo; blank = skip
+    PIAPI_API_KEY: str = ""
+    KLING_API_KEY: str = ""  # AK:SK pair for the direct Kling API
+    UNSPLASH_ACCESS_KEY: str = ""
+    REPLICATE_API_TOKEN: str = ""
+
+    # Voice. Best/free-tier-compatible voices first. Library voices such as
+    # Rachel require a paid plan (ElevenLabs returns 402), so they must not be
+    # the default. The voice/model chains let a free key fall through instead
+    # of producing a silent reel.
+    ELEVENLABS_API_KEY: str = ""
+    ELEVENLABS_VOICE_ID: str = "EXAVITQu4vr4xnSDxMaL"  # Sarah (premade/free)
+    ELEVENLABS_VOICE_FALLBACKS: str = (
+        "JBFqnCBsd6RMkjVDRZzb,CwhRBWXzGAHq8TQ4Fs17,"
+        "FGY2WhTYpPnrIDTdsKH5,IKne3meq5aSn9XLyUdCD")
+    # Paid Creator/Pro/PAYG keys get this library voice + the newest model
+    # first. Free keys cannot use library voices (HTTP 402), so they get the
+    # premade voice chain above instead.
+    ELEVENLABS_PREMIUM_VOICE_ID: str = "jUrIrhDMRD2stVP0y1yj"
+    ELEVENLABS_PREMIUM_MODEL: str = "eleven_v3"
+    ELEVENLABS_MODEL: str = "eleven_multilingual_v2"
+    ELEVENLABS_MODEL_FALLBACKS: str = "eleven_turbo_v2_5,eleven_flash_v2_5"
+    SARVAM_API_KEY: str = ""
+    # bulbul:v3 is the current model; v2 is deprecated but kept as a
+    # fallback. Speakers differ per model, so the chain below includes
+    # both v3 and v2 voices and each is tried against each model.
+    SARVAM_SPEAKER: str = "priya"  # bulbul:v3 female Hindi
+    SARVAM_SPEAKER_FALLBACKS: str = (
+        "ritu,neha,kavya,shreya,anushka,manisha")
+    SARVAM_MODEL: str = "bulbul:v3"
+    SARVAM_MODEL_FALLBACKS: str = "bulbul:v2"
+    # Safety: never ship a silent reel silently. If every voice provider
+    # fails, fail the job with a clear error unless this is explicitly on.
+    TTS_ALLOW_SILENCE: bool = False
+    TTS_MIN_MEAN_VOLUME_DB: float = -45.0
+
+    # Captions / dedupe / ops (optional)
+    ASSEMBLYAI_API_KEY: str = ""
+    VOYAGE_API_KEY: str = ""
+    UPSTAGE_API_KEY: str = ""
+    WEATHERAPI_KEY: str = ""
+    STRIPE_SECRET_KEY: str = ""
+    SENDGRID_API_KEY: str = ""
+
+    # --- Optional read-only external credential database ---
+    # A separate database from DATABASE_URL. Keys are selected by priority
+    # and rotated on auth/rate-limit/server errors. Blank = use .env keys only.
+    CREDENTIALS_DATABASE_URL: str = ""
+    CREDENTIALS_TABLE: str = ""
+    CREDENTIALS_SCHEMA: str = ""
+    CREDENTIALS_PROVIDER_COLUMN: str = ""
+    CREDENTIALS_KEY_COLUMN: str = ""
+    CREDENTIALS_PRIORITY_COLUMN: str = ""
+    CREDENTIALS_PRIORITY_DESC: bool = True
+    CREDENTIALS_STATUS_COLUMN: str = ""
+    # Only used when Status is an enum/int instead of active/disabled text.
+    # Example for APIHunter-style APIKeys: 1 / -99,0,6,7
+    CREDENTIALS_ACTIVE_STATUSES: str = ""
+    CREDENTIALS_INACTIVE_STATUSES: str = ""
+    CREDENTIALS_COOLDOWN_COLUMN: str = ""
+    CREDENTIALS_EXPIRES_COLUMN: str = ""
+    CREDENTIALS_LABEL_COLUMN: str = ""
+    # Plan tags and remaining credits. This credential DB stores ElevenLabs
+    # free/payg/starter/creator/growing_business in AccountTier and balances
+    # such as "9,999 chars" in Balance. Paid keys are then tried first and
+    # get the premium voice/model chain.
+    CREDENTIALS_TIER_COLUMN: str = "AccountTier"
+    CREDENTIALS_BALANCE_COLUMN: str = "Balance"
+    CREDENTIALS_CACHE_SECONDS: int = 600
+    CREDENTIALS_COOLDOWN_SECONDS: int = 300
+    # When every key fails, pull the pool once more (rate-limited) in case
+    # fresh keys were added. Set seconds to 0 to allow unlimited retries.
+    CREDENTIALS_REFRESH_ON_EXHAUSTION: bool = True
+    CREDENTIALS_FORCE_REFRESH_SECONDS: int = 600
+    # JSON object mapping DB provider labels to canonical names.
+    # Example: {"100": "groq", "200": "stability"}
+    CREDENTIALS_PROVIDER_MAP: str = "{}"
+    # Only these provider families are loaded from the external credential DB.
+    # The production APIKeys table also contains unrelated Stripe, SSH,
+    # SendGrid, AWS IAM and Facebook tokens; loading or counting those as
+    # generation keys is misleading and can route a publisher request to a
+    # leaked user token. Empty string keeps the legacy "load everything"
+    # behavior.
+    CREDENTIALS_PROVIDER_ALLOWLIST: str = (
+        "gemini,groq,cohere,cerebras,stability,leonardo,piapi,unsplash,"
+        "replicate,elevenlabs,sarvam,assemblyai,voyage,upstage,weatherapi,"
+        "pexels,tmdb,kling,openrouter")
+    # Periodic, read-only validation of the keys Hope actually uses. State is
+    # local (never written back to the scanner DB). Invalid 401/403 keys are
+    # quarantined in-process; 429/5xx failures get a short cooldown.
+    CREDENTIALS_VALIDATION_ENABLED: bool = True
+    CREDENTIALS_VALIDATION_INTERVAL_MINUTES: int = 10
+    CREDENTIALS_VALIDATION_BATCH_SIZE: int = 200
+    CREDENTIALS_VALIDATION_CONCURRENCY: int = 6
+    CREDENTIALS_VALIDATION_TIMEOUT_SECONDS: int = 20
+    CREDENTIALS_VALIDATION_RECHECK_HOURS: int = 6
+    CREDENTIALS_VALIDATION_STATUSES: str = "1"
+    # Blank -> <LOCAL_STORAGE_DIR>/.state/credential_validation.json, which
+    # lives on the persistent media volume in production.
+    CREDENTIALS_VALIDATION_STATE_PATH: str = ""
+
     # --- Publisher tokens (all optional; no tokens = clean not_configured) ---
     FACEBOOK_PAGE_ID: str = ""
     FACEBOOK_PAGE_TOKEN: str = ""
+    FACEBOOK_REELS: bool = True
+    FACEBOOK_REELS_FALLBACK: bool = False
+    FACEBOOK_LONG_VIDEO_SECONDS: int = 90
     INSTAGRAM_USER_ID: str = ""
     INSTAGRAM_ACCESS_TOKEN: str = ""
     YOUTUBE_ACCESS_TOKEN: str = ""

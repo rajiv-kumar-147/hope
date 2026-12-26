@@ -57,6 +57,8 @@ pre{background:#0b0e14;border:1px solid #232c44;border-radius:8px;padding:10px;o
 </div>
 <div class="row">
 <input id="c_th_text" placeholder="High-CTR Thumbnail text (e.g. PART 1 • UNBELIEVABLE 😱 / DO NOT MISS THIS)">
+<select id="c_sub" style="max-width:160px" title="Burned subtitles"><option value="hinglish" selected>Hinglish subs</option><option value="hi">Hindi (Devanagari)</option><option value="en">English subs</option><option value="none">No subtitles</option></select>
+<input id="c_outro" placeholder="Outro text (blank=none)" style="max-width:220px">
 <button onclick="genClips()">Generate clips</button>
 </div>
 <div class="row" style="gap:6px;flex-wrap:wrap">
@@ -68,7 +70,8 @@ pre{background:#0b0e14;border:1px solid #232c44;border-radius:8px;padding:10px;o
 <button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='🎬 PART 1 • FULL STORY'">🎬 PART 1 • FULL STORY</button>
 </div>
 <div id="ccards" class="cards"></div>
-<div class="row"><input id="pkg_cid" placeholder="clip_id"><select id="pkg_plat" style="max-width:140px"><option>youtube</option><option>instagram</option><option>tiktok</option><option>facebook</option><option>telegram</option></select><button onclick="pkg()">Package</button></div>
+<div class="row"><input id="pkg_cid" placeholder="clip_id"><select id="pkg_plat" style="max-width:140px"><option>facebook</option><option>youtube</option><option>instagram</option><option>tiktok</option><option>telegram</option></select><button onclick="pkg()">Package</button></div>
+<div class="row"><input id="pkg_series" placeholder="series key (e.g. doraemon)"><input id="pkg_part" type="number" min="0" placeholder="part (0=auto)" style="max-width:120px"><input id="pkg_full" placeholder="full 10-min clip URL"></div>
 <pre id="pkg_out">—</pre></section>
 
 <section><h2>6 · Publish</h2>
@@ -80,6 +83,33 @@ pre{background:#0b0e14;border:1px solid #232c44;border-radius:8px;padding:10px;o
 <section><h2>7 · Analytics</h2>
 <div class="row"><button onclick="summary()">Dashboard summary</button><input id="a_pid" placeholder="post_id"><button class="ghost" onclick="refreshPost()">Refresh post</button></div>
 <pre id="a_out">—</pre></section>
+
+<section><h2>8 · Approvals <span class="muted">(real uploads need Approve; same state machine as Telegram)</span></h2>
+<div class="row"><button onclick="loadApprovals()">Refresh pending</button><button class="ghost" onclick="loadWorkflows()">Workflows</button></div>
+<div id="acards" class="cards"></div>
+<pre id="ap_out">—</pre></section>
+
+<section><h2>9 · Faceless AI Reels <span class="muted">(auto-trend → script → images → voice → reel → approval)</span></h2>
+<div class="row">
+<input id="fr_niche" value="mind-blowing science facts" placeholder="niche">
+<input id="fr_topic" placeholder="topic (blank = auto from trends)">
+<select id="fr_lang" style="max-width:130px"><option value="en">English</option><option value="hi">Hindi</option><option value="hinglish">Hinglish</option></select>
+<input id="fr_scenes" value="6" type="number" min="3" max="10" style="max-width:80px" title="Scenes">
+<input id="fr_secs" value="35" type="number" min="15" max="90" style="max-width:90px" title="Seconds">
+<select id="fr_plat" style="max-width:130px"><option>facebook</option><option>youtube</option><option>instagram</option></select>
+</div>
+<div class="row">
+<input id="fr_series" placeholder="series key (blank = no part number)">
+<input id="fr_full" placeholder="full clip URL (optional)">
+<label class="muted" style="align-self:center"><input type="checkbox" id="fr_trend" checked style="min-width:0"> auto-trend seeds</label>
+<label class="muted" style="align-self:center"><input type="checkbox" id="fr_auto" style="min-width:0"> auto-publish after render</label>
+</div>
+<div class="row"><textarea id="fr_seeds" placeholder="extra seeds, comma separated (optional)"></textarea></div>
+<div class="row"><button onclick="createReel()">Generate reel</button><button class="ghost" onclick="loadReels()">Refresh jobs</button><span class="muted" id="fr_stage">idle</span><span class="muted" id="fr_pct"></span></div>
+<div class="row" id="fr_progresswrap" style="display:none"><div style="background:#222736;border-radius:6px;height:14px;overflow:hidden;flex:1"><div id="fr_bar" style="background:linear-gradient(90deg,#3b82f6,#06b6d4);height:100%;width:0%;transition:width .3s"></div></div></div>
+<div id="frcards" class="cards"></div>
+<pre id="fr_out">—</pre>
+<div class="muted" style="font-size:12px">No image key → color cards; no voice key → silent captions. Add PEXELS_API_KEY / UNSPLASH_ACCESS_KEY / ELEVENLABS_API_KEY / SARVAM_API_KEY in .env for production quality.</div></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
@@ -107,16 +137,29 @@ try{const res=await call("/api/telegram/friend/select",{method:"POST",headers:{"
 async function tgFetch(){show("tg_out",await call("/api/telegram/channel/fetch",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({file_id:$("tg_file").value,title:$("tg_title").value})}))}
 async function fromTrend(){let t={};try{t=JSON.parse($("p_trend").value||"{}")}catch(e){}const j=await call("/api/prompts/from-trend",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({trend:{id:t.id||"",title:t.title||"",overview:t.overview||"",source:t.source||""},style:$("p_style").value,ratio:$("p_ratio").value})});show("p_out",j);if(j.data?.prompt){$("p_id").textContent=j.data.prompt.id;$("v_pid").value=j.data.prompt.id;$("p_raw").value=j.data.suggestion||$("p_raw").value}}
 async function enhance(){const j=await call("/api/prompts/enhance",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({raw:$("p_raw").value,trend_context:$("p_trend").value.slice(0,400),style:$("p_style").value,ratio:$("p_ratio").value})});show("p_out",j);if(j.data?.prompt){$("p_id").textContent=j.data.prompt.id;$("v_pid").value=j.data.prompt.id}}
-async function genVideo(){const j=await call("/api/videos/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt_id:$("v_pid").value,provider:$("v_prov").value,duration:+$("v_dur").value,ratio:$("p_ratio").value})});show("v_out",j);if(j.data?.result?.master_video_id)$("c_mid").value=j.data.result.master_video_id}
-async function genClips(){const len=+$("c_len").value||15;const j=await call("/api/clips/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({master_video_id:$("c_mid").value,count:+$("c_n").value||3,min_len:len,max_len:len,ratio:$("c_ratio").value||"9:16",strategy:$("c_strat").value,thumbnail_text:$("c_th_text").value||""})});const ids=j.data?.result?.clip_ids||[];const l=ids.length?await call(`/api/clips?master_video_id=${$("c_mid").value}`):null;const items=(l?.data?.items)||[];$("ccards").innerHTML=items.map(c=>{const vurl=(c.s3_url||"").startsWith("http")?c.s3_url:api()+c.s3_url;const thurl=c.thumb?((c.thumb.startsWith("http")?c.thumb:api()+c.thumb)):"";return `<div class="card">${thurl?`<div style="position:relative"><img src="${thurl}" style="width:100%;border-radius:6px;margin-bottom:6px" alt="thumbnail"><span style="position:absolute;bottom:12px;left:6px;background:rgba(0,0,0,0.75);color:#ffe600;font-size:10px;font-weight:bold;padding:2px 6px;border-radius:4px">HIGH-CTR THUMBNAIL</span></div>`:""}<b>${c.title}</b><div class="muted">${c.start}s–${c.end}s · score ${c.score}</div><div>${(c.hashtags||[]).map(h=>`<span class="tag">#${h}</span>`).join("")}</div><div class="row"><button onclick="pickClip('${c.id}')">Package</button><a href="${vurl}" target="_blank" class="muted">video</a>${thurl?`<a href="${thurl}" target="_blank" class="muted" style="color:#ffe600">thumb</a>`:""}</div></div>`}).join("");if(!ids.length)show("pkg_out",j)}
+async function genVideo(){const j=await call("/api/videos/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt_id:$("v_pid").value,provider:$("v_prov").value,duration:+$("v_dur").value,ratio:$("p_ratio").value})});show("v_out",j);const jid=j.data?.id;if(!jid)return;const timer=setInterval(async()=>{try{const s=await call(`/api/videos/jobs/${jid}`);const d=s.data||{};if(d.status==="queued"||d.status==="running"){show("v_out",{...s,data:{...d,checkpoint:`${d.status} ${d.progress||0}%`}});return}clearInterval(timer);show("v_out",s);if(d.status==="done"&&d.result?.master_video_id)$("c_mid").value=d.result.master_video_id}catch(err){clearInterval(timer);show("v_out",{success:false,error:String(err)})}},5000)}
+async function genClips(){const len=+$("c_len").value||15;const sub=$("c_sub").value;const j=await call("/api/clips/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({master_video_id:$("c_mid").value,count:+$("c_n").value||3,min_len:len,max_len:len,ratio:$("c_ratio").value||"9:16",strategy:$("c_strat").value,thumbnail_text:$("c_th_text").value||"",subtitles:sub!=="none",subtitle_lang:sub==="none"?"hinglish":sub,outro_text:$("c_outro").value||""})});const ids=j.data?.result?.clip_ids||[];const l=ids.length?await call(`/api/clips?master_video_id=${$("c_mid").value}`):null;const items=(l?.data?.items)||[];$("ccards").innerHTML=items.map(c=>{const vurl=(c.s3_url||"").startsWith("http")?c.s3_url:api()+c.s3_url;const thurl=c.thumb?((c.thumb.startsWith("http")?c.thumb:api()+c.thumb)):"";return `<div class="card">${thurl?`<div style="position:relative"><img src="${thurl}" style="width:100%;border-radius:6px;margin-bottom:6px" alt="thumbnail"><span style="position:absolute;bottom:12px;left:6px;background:rgba(0,0,0,0.75);color:#ffe600;font-size:10px;font-weight:bold;padding:2px 6px;border-radius:4px">HIGH-CTR THUMBNAIL</span></div>`:""}<b>${c.title}</b><div class="muted">${c.start}s–${c.end}s · score ${c.score}</div><div>${(c.hashtags||[]).map(h=>`<span class="tag">#${h}</span>`).join("")}</div><div class="row"><button onclick="pickClip('${c.id}')">Package</button><a href="${vurl}" target="_blank" class="muted">video</a>${thurl?`<a href="${thurl}" target="_blank" class="muted" style="color:#ffe600">thumb</a>`:""}</div></div>`}).join("");if(!ids.length)show("pkg_out",j)}
 $("c_ratio").addEventListener("change",e=>{$("c_len").value=(e.target.value==="16:9")?600:15});
 function pickClip(id){$("pkg_cid").value=id}
-async function pkg(){show("pkg_out",await call(`/api/clips/${$("pkg_cid").value}/package`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({platform:$("pkg_plat").value})}))}
+async function pkg(){const part=+$("pkg_part").value||0;show("pkg_out",await call(`/api/clips/${$("pkg_cid").value}/package`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({platform:$("pkg_plat").value,series:$("pkg_series").value||"",part,full_url:$("pkg_full").value||""})}))}
+async function loadApprovals(){
+const j=await call("/api/approvals?state=AWAITING_APPROVAL");$("ap_out").textContent=JSON.stringify(j,null,1).slice(0,4000);
+const items=j.data?.items||[];$("acards").innerHTML=items.map(a=>{const vurl=(a.s3_url||"").startsWith("http")?a.s3_url:api()+(a.s3_url||"");return `<div class="card"><b>${a.title||a.clip_id.slice(0,8)}</b><div class="muted">${a.duration||"?"}s · ${a.state}</div><div class="muted">${(a.description||"").slice(0,180)}</div><div class="row"><button onclick="appr('${a.clip_id}','approve')">Approve</button><button class="ghost" onclick="appr('${a.clip_id}','reject')">Reject</button><button class="ghost" onclick="appr('${a.clip_id}','regenerate')">Regenerate</button><a class="muted" href="${vurl}" target="_blank">video</a></div><div class="muted">${a.clip_id}</div></div>`}).join("")||'<span class="muted">nothing waiting for approval</span>'}
+async function appr(id,action){const j=await call(`/api/clips/${id}/${action}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(action==="regenerate"?{strategy:"scene",subtitles:true,subtitle_lang:"hinglish"}:{})});show("ap_out",j);loadApprovals()}
+async function loadWorkflows(){show("ap_out",await call("/api/workflows"))}
 function selPlats(){return [...document.querySelectorAll("#plats input:checked")].map(x=>x.value)}
 async function publish(){show("pub_out",await call("/api/publish",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({clip_ids:$("pub_cids").value.split(",").map(s=>s.trim()).filter(Boolean),platforms:selPlats(),schedule_type:$("pub_type").value,run_at:$("pub_at").value,dry_run:$("pub_dry").checked})}))}
 async function listPosts(){show("pub_out",await call("/api/posts"))}
 async function summary(){show("a_out",await call("/api/analytics"))}
 async function refreshPost(){show("a_out",await call("/api/analytics/refresh",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({post_id:$("a_pid").value})}))}
+function frEsc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function frCard(d){const url=d.video_url||d.result?.video_url||"";const full=url.startsWith("http")?url:api()+url;const st=d.state||"";return `<div class="card"><b>${frEsc(d.title||d.movie_title||"Faceless reel")}</b><div class="muted">${frEsc(st)} · ${d.progress||0}% ${frEsc(d.stage||"")}</div>${d.error?`<div class="muted" style="color:#f87171">${frEsc(d.error)}</div>`:""}${url?`<div><a class="muted" href="${full}" target="_blank">video</a></div>`:""}<div class="row">${st==="AWAITING_CLIP_APPROVAL"?`<button onclick="publishReel('${d.job_id}')">Approve & Publish</button>`:""}${st==="FAILED"?`<button class="ghost" onclick="retryReel('${d.job_id}')">Retry</button>`:""}${d.clip_id?`<button class="ghost" onclick="$('pkg_cid').value='${d.clip_id}'">Use clip</button>`:""}</div><div class="muted">${frEsc(d.job_id)}</div></div>`}
+async function loadReels(){const j=await call("/api/faceless/reels?limit=20");$("frcards").innerHTML=(j.data?.items||[]).map(frCard).join("")||'<span class="muted">no faceless jobs yet</span>';show("fr_out",j)}
+async function createReel(){const seeds=$("fr_seeds").value.split(",").map(s=>s.trim()).filter(Boolean);const body={niche:$("fr_niche").value,topic:$("fr_topic").value,language:$("fr_lang").value,scenes:+$("fr_scenes").value,seconds:+$("fr_secs").value,platform:$("fr_plat").value,series:$("fr_series").value,full_url:$("fr_full").value,auto_trend:$("fr_trend").checked,auto_publish:$("fr_auto").checked,seeds};const j=await call("/api/faceless/reels",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});show("fr_out",j);if(j.data?.job_id){$("fr_progresswrap").style.display="flex";$("fr_bar").style.width="0%";$("fr_pct").textContent="0%";$("fr_stage").textContent="queued";pollReel(j.data.job_id)}}
+async function pollReel(id){for(let i=0;i<160;i++){await new Promise(r=>setTimeout(r,3000));const j=await call(`/api/faceless/reels/${id}`);const d=j.data||{};const pct=d.progress||0;$("fr_bar").style.width=pct+"%";$("fr_pct").textContent=pct+"%";$("fr_stage").textContent=(d.stage||d.state||"")+(d.error?" — "+d.error:"");if(["AWAITING_CLIP_APPROVAL","COMPLETED","FAILED","CANCELLED"].includes(d.state)){show("fr_out",j);loadReels();return}}}
+async function publishReel(id){if(!confirm("Approve and publish this reel to Facebook now?"))return;show("fr_out",await call(`/api/faceless/reels/${id}/publish`,{method:"POST"}));loadReels()}
+async function retryReel(id){show("fr_out",await call(`/api/faceless/reels/${id}/retry`,{method:"POST"}));pollReel(id)}
+loadReels().catch(()=>{});
 health();
 </script>
 </body>

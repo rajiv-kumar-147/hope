@@ -64,6 +64,9 @@ Retention rules that bound growth:
 * a clip is deleted only after every `ScheduledPost` is `done`/`cancelled`,
   at least one real upload succeeded, and no publish record is
   `uploading`/`unknown`;
+* a 10-15 minute movie part is additionally kept while its reel is pending,
+  awaiting review, approved, or rejected within the last 24 hours, because
+  Regenerate cuts a new reel from that file;
 * orphans are removed only after 48 hours and only when no row references
   them.
 

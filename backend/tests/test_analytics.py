@@ -5,6 +5,8 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.helpers import generate_video
+
 os.environ["SKIP_SCHEDULER"] = "True"
 
 
@@ -34,9 +36,7 @@ def client(tmp_path, monkeypatch):
 def _done_post(client, platform="youtube") -> str:
     pr = client.post("/api/prompts/enhance", json={"raw": "stats test clip"}).json()
     pid = pr["data"]["prompt"]["id"]
-    vid = client.post("/api/videos/generate",
-                      json={"prompt_id": pid, "duration": 10}).json(
-                      )["data"]["result"]["master_video_id"]
+    vid = generate_video(client, prompt_id=pid, duration=10)
     cid = client.post("/api/clips/generate",
                       json={"master_video_id": vid, "count": 1}).json(
                       )["data"]["result"]["clip_ids"][0]
