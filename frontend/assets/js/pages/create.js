@@ -32,8 +32,18 @@ async function faceless(ctx) {
       const result = await ctx.api.post("/api/faceless/reels", body); ctx.toast("Reel generation started.");
       const output = ctx.root.querySelector("#create-output");
       const paint = (job) => { output.innerHTML = `<div class="detail-top"><div><h3>${esc(job.movie_title || body.topic || body.niche)}</h3><span class="mono subtle">${esc(job.job_id)}</span></div>${statusBadge(job.state)}</div><p><strong>${job.progress || 0}%</strong> · ${esc(job.stage || "queued")}</p>${progress(job.progress)}${job.error ? `<div class="error-box" style="margin-top:12px">${esc(job.error)}</div>` : ""}<div class="actions" style="margin-top:14px"><a class="button secondary" href="${href("jobs", { status: "all", kind: "workflow", id: job.job_id })}">Inspect job</a></div>${rawDetails(job)}`; };
-      paint({ ...result, progress: 0, stage: "queued", movie_title: body.topic || body.niche });
-      ctx.watch(`faceless:${result.job_id}`, () => ctx.api.get(`/api/faceless/reels/${result.job_id}`), (job, error) => { if (error) return ctx.announce(`Progress update failed. ${error.message}`); paint(job); ctx.announce(`${job.progress || 0}% ${job.stage || job.state}`); }, { interval: 3000, terminal: (job) => ["AWAITING_CLIP_APPROVAL", "COMPLETED", "FAILED", "CANCELLED"].includes(job?.state) });
+      const facelessSignature = (job) => [job?.state, job?.progress, job?.stage, job?.error, job?.movie_title].join("|");
+      const initial = { ...result, progress: 0, stage: "queued", movie_title: body.topic || body.niche };
+      let lastSignature = facelessSignature(initial);
+      paint(initial);
+      ctx.watch(`faceless:${result.job_id}`, () => ctx.api.get(`/api/faceless/reels/${result.job_id}`), (job, error) => {
+        if (error) return ctx.announce(`Progress update failed. ${error.message}`);
+        if (!output.isConnected) return;
+        const signature = facelessSignature(job);
+        if (signature === lastSignature) return;
+        lastSignature = signature; paint(job);
+        ctx.announce(`${job.progress || 0}% ${job.stage || job.state || "queued"}`);
+      }, { interval: 3000, terminal: (job) => ["AWAITING_CLIP_APPROVAL", "COMPLETED", "FAILED", "CANCELLED"].includes(job?.state) });
     } catch (error) { ctx.toast(error.message, true); ctx.root.querySelector("#create-output").innerHTML = `<div class="error-state"><strong>Reel did not start</strong><p>${esc(error.message)}</p><span>Your form values are preserved. Fix the issue and try again.</span></div>`; }
     finally { setBusy(button, false); }
   });
@@ -71,10 +81,17 @@ async function telegram(ctx) {
     <form id="telegram-file" class="form-grid">${field("tg-file", "Channel file ID", '<input id="tg-file" name="file_id" required>')}${field("tg-title", "Title (optional)", '<input id="tg-title" name="title">')}<div class="wide actions"><button class="button secondary" type="submit">Fetch file ID</button></div></form>
   </div></div>${outputPanel("Telegram result")}`);
   const output = ctx.root.querySelector("#create-output");
-  const watchJob = (job) => ctx.watch(`telegram:${job.id}`, () => ctx.api.get(`/api/jobs/${job.id}`), (value, error) => {
-    if (error) return ctx.announce(`Telegram progress unavailable. ${error.message}`);
-    output.innerHTML = `<div class="detail-top"><h3>${esc(value.checkpoint || value.type)}</h3>${statusBadge(value.status)}</div><p><strong>${value.progress || 0}%</strong></p>${progress(value.progress)}${value.error ? `<div class="error-box">${esc(value.error)}</div>` : ""}${value.result?.source_id ? `<p class="notice">Source ID: <span class="mono">${esc(value.result.source_id)}</span> <a href="${href("create", { task: "clips", source: value.result.source_id })}">Create clips</a></p>` : ""}${rawDetails(value)}`;
-  }, { interval: 1000, terminal: (value) => ["done", "failed", "cancelled"].includes(value?.status) });
+  const watchJob = (job) => {
+    let lastSignature = "";
+    ctx.watch(`telegram:${job.id}`, () => ctx.api.get(`/api/jobs/${job.id}`), (value, error) => {
+      if (error) return ctx.announce(`Telegram progress unavailable. ${error.message}`);
+      if (!output.isConnected) return;
+      const signature = [value?.status, value?.progress, value?.checkpoint, value?.error, value?.result?.source_id].join("|");
+      if (signature === lastSignature) return;
+      lastSignature = signature;
+      output.innerHTML = `<div class="detail-top"><h3>${esc(value.checkpoint || value.type)}</h3>${statusBadge(value.status)}</div><p><strong>${value.progress || 0}%</strong></p>${progress(value.progress)}${value.error ? `<div class="error-box">${esc(value.error)}</div>` : ""}${value.result?.source_id ? `<p class="notice">Source ID: <span class="mono">${esc(value.result.source_id)}</span> <a href="${href("create", { task: "clips", source: value.result.source_id })}">Create clips</a></p>` : ""}${rawDetails(value)}`;
+    }, { interval: 1000, terminal: (value) => ["done", "failed", "cancelled"].includes(value?.status) });
+  };
   ctx.root.querySelector("#telegram-search").addEventListener("submit", async (event) => { event.preventDefault(); const button = event.submitter; setBusy(button, true, "Searching…"); try { const job = await ctx.api.post("/api/telegram/friend/search", formData(event.currentTarget)); const options = job.result?.options || []; output.innerHTML = `<h3>Select a result</h3><div class="actions">${options.slice(0, 20).map((option) => `<button class="button secondary" type="button" data-option="${esc(option.key)}">${esc(option.label)}</button>`).join("") || '<p class="muted">No options found.</p>'}</div>${rawDetails(job)}`; output.querySelectorAll("[data-option]").forEach((control) => control.addEventListener("click", async () => { try { const selected = await ctx.api.post("/api/telegram/friend/select", { job_id: job.id, option_key: control.dataset.option }, { timeout: 600000 }); watchJob(selected); } catch (error) { ctx.toast(error.message, true); } })); } catch (error) { output.innerHTML = `<div class="error-state"><strong>Search failed</strong><p>${esc(error.message)}</p></div>`; } finally { setBusy(button, false); } });
   ctx.root.querySelector("#telegram-file").addEventListener("submit", async (event) => { event.preventDefault(); const button = event.submitter; setBusy(button, true, "Fetching…"); try { const job = await ctx.api.post("/api/telegram/channel/fetch", formData(event.currentTarget), { timeout: 600000 }); watchJob(job); } catch (error) { output.innerHTML = `<div class="error-state"><strong>Fetch failed</strong><p>${esc(error.message)}</p></div>`; } finally { setBusy(button, false); } });
 }
@@ -91,7 +108,7 @@ async function video(ctx) {
   ctx.root.querySelector("#trend-form").addEventListener("submit", (event) => { event.preventDefault(); const data = formData(event.currentTarget); getTrends(`/api/search?q=${encodeURIComponent(data.q)}&region=${encodeURIComponent(data.region)}`); });
   ctx.root.querySelector("#load-trends").addEventListener("click", () => getTrends(`/api/trending?region=${encodeURIComponent(ctx.root.querySelector("#trend-region").value)}&limit=8`));
   ctx.root.querySelector("#prompt-form").addEventListener("submit", async (event) => { event.preventDefault(); const button = event.submitter; setBusy(button, true, "Enhancing…"); try { const data = await ctx.api.post("/api/prompts/enhance", formData(event.currentTarget)); ctx.root.querySelector("#video-prompt").value = data.prompt?.id || ""; ctx.root.querySelector("#prompt-raw").value = data.enhanced || event.currentTarget.raw.value; output.innerHTML = rawDetails(data, "Enhanced prompt"); } catch (error) { ctx.toast(error.message, true); } finally { setBusy(button, false); } });
-  ctx.root.querySelector("#video-form").addEventListener("submit", async (event) => { event.preventDefault(); const button = event.submitter; setBusy(button, true, "Queuing…"); try { const data = formData(event.currentTarget); data.duration = Number(data.duration); data.ratio = ctx.root.querySelector("#prompt-ratio").value; const job = await ctx.api.post("/api/videos/generate", data); ctx.watch(`video:${job.id}`, () => ctx.api.get(`/api/videos/jobs/${job.id}`), (value, error) => { if (error) return ctx.announce(error.message); output.innerHTML = `<div class="detail-top"><h3>Video generation</h3>${statusBadge(value.status)}</div>${progress(value.progress)}<p>${esc(value.checkpoint || value.status)}</p>${value.result?.master_video_id ? `<p class="notice">Master video ID: <span class="mono">${esc(value.result.master_video_id)}</span></p>` : ""}${rawDetails(value)}`; }, { interval: 5000, terminal: (value) => ["done", "failed", "cancelled"].includes(value?.status) }); } catch (error) { ctx.toast(error.message, true); } finally { setBusy(button, false); } });
+  ctx.root.querySelector("#video-form").addEventListener("submit", async (event) => { event.preventDefault(); const button = event.submitter; setBusy(button, true, "Queuing…"); try { const data = formData(event.currentTarget); data.duration = Number(data.duration); data.ratio = ctx.root.querySelector("#prompt-ratio").value; const job = await ctx.api.post("/api/videos/generate", data); let lastSignature = ""; ctx.watch(`video:${job.id}`, () => ctx.api.get(`/api/videos/jobs/${job.id}`), (value, error) => { if (error) return ctx.announce(error.message); if (!output.isConnected) return; const signature = [value?.status, value?.progress, value?.checkpoint, value?.error, value?.result?.master_video_id].join("|"); if (signature === lastSignature) return; lastSignature = signature; output.innerHTML = `<div class="detail-top"><h3>Video generation</h3>${statusBadge(value.status)}</div>${progress(value.progress)}<p>${esc(value.checkpoint || value.status)}</p>${value.result?.master_video_id ? `<p class="notice">Master video ID: <span class="mono">${esc(value.result.master_video_id)}</span></p>` : ""}${rawDetails(value)}`; }, { interval: 5000, terminal: (value) => ["done", "failed", "cancelled"].includes(value?.status) }); } catch (error) { ctx.toast(error.message, true); } finally { setBusy(button, false); } });
 }
 
 export async function renderCreate(ctx) {
