@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { normalizeActivity, timelineFor } from "../assets/js/activity.js";
+import { activitySignature, normalizeActivity, normalizeTransitions, timelineFor } from "../assets/js/activity.js";
 import { PollingManager } from "../assets/js/polling.js";
 import { href, parseRoute } from "../assets/js/router.js";
 
@@ -65,4 +65,25 @@ test("polling pauses while hidden and resumes immediately", async () => {
   await new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal(calls, 1);
   manager.destroy();
+});
+
+test("activity signature changes only when visible state changes", () => {
+  const base = { id: "one", kind: "job", status: "running", progress: 40, checkpoint: "downloading" };
+  const first = activitySignature([base]);
+  assert.equal(first, activitySignature([{ ...base }]));
+  assert.notEqual(first, activitySignature([{ ...base, progress: 41 }]));
+  assert.notEqual(first, activitySignature([{ ...base, checkpoint: "clipping" }]));
+  assert.notEqual(first, activitySignature([{ ...base, status: "done" }]));
+});
+
+test("transition history drops empty rows and keeps fields", () => {
+  const rows = normalizeTransitions([
+    { from: "QUEUED", to: "PROCESSING", reason: "started", at: "2026-12-27T10:00:00" },
+    { to: "", reason: "", at: "" },
+    null,
+  ]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].from, "QUEUED");
+  assert.equal(rows[0].to, "PROCESSING");
+  assert.equal(rows[0].reason, "started");
 });

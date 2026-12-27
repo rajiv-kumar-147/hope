@@ -24,3 +24,18 @@ export function timelineFor(operation = {}) {
     state: operation.error && index === currentIndex ? "failed" : index < currentIndex ? "complete" : index === currentIndex ? "current" : "pending",
   }));
 }
+
+export function activitySignature(items = []) {
+  return (Array.isArray(items) ? items : [])
+    .map((item) => [item.id, item.kind, item.status, item.progress, item.checkpoint].join(":"))
+    .join("|");
+}
+
+export function normalizeTransitions(items = []) {
+  return (Array.isArray(items) ? items : [])
+    .map((item) => ({
+      from: String(item?.from || ""), to: String(item?.to || ""),
+      reason: String(item?.reason || ""), at: String(item?.at || ""),
+    }))
+    .filter((item) => item.to || item.reason || item.at);
+}
