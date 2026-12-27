@@ -1,166 +1,38 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hope — Viral Clips Factory</title>
-<style>
-:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0b0e14;color:#e6e9f0;font:14px/1.5 system-ui,sans-serif}
-header{display:flex;gap:10px;align-items:center;padding:12px 16px;background:#111624;position:sticky;top:0;z-index:5;flex-wrap:wrap}
-header h1{font-size:16px;margin:0}.pill{font-size:12px;padding:2px 10px;border-radius:99px;background:#223}.ok{background:#123f22}.bad{background:#4a1d1d}
-main{max-width:1100px;margin:0 auto;padding:16px;display:grid;gap:16px}
-section{background:#111624;border:1px solid #232c44;border-radius:12px;padding:14px}
-h2{margin:0 0 10px;font-size:15px}.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
-input,select,textarea{background:#0b0e14;color:#e6e9f0;border:1px solid #2b3654;border-radius:8px;padding:8px;flex:1;min-width:140px}
-button{background:#3b82f6;border:0;color:#fff;border-radius:8px;padding:8px 14px;cursor:pointer}button:disabled{opacity:.5}button.ghost{background:#223}
-pre{background:#0b0e14;border:1px solid #232c44;border-radius:8px;padding:10px;overflow:auto;max-height:300px;font-size:12px}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}.card{border:1px solid #2b3654;border-radius:10px;padding:10px;background:#0d1322}
-.card img{width:100%;border-radius:6px}.card b{display:block;margin:6px 0}.muted{color:#8b93a7;font-size:12px}
-.tag{display:inline-block;background:#223;border-radius:6px;padding:1px 8px;margin:1px;font-size:12px}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#080b10">
+  <title>Hope · Media operations</title>
+  <!-- Preserved command routes: /api/trending /api/videos/generate /api/clips/generate /api/publish /api/analytics -->
+  <link rel="stylesheet" href="/assets/styles/tokens.css">
+  <link rel="stylesheet" href="/assets/styles/base.css">
+  <link rel="stylesheet" href="/assets/styles/components.css">
+  <link rel="stylesheet" href="/assets/styles/pages.css">
 </head>
 <body>
-<header>
-<h1>Hope — Viral Clips Factory</h1>
-<input id="api" style="max-width:320px" placeholder="API base">
-<button class="ghost" onclick="health()">Health</button>
-<span id="hb" class="pill">unknown</span>
-</header>
-<main>
-<section><h2>1 · Trending</h2>
-<div class="row"><input id="t_region" value="IN" style="max-width:90px"><input id="t_limit" value="8" type="number" style="max-width:80px"><button onclick="trending()">Load</button><input id="t_q" placeholder="search…"><button class="ghost" onclick="search()">Search</button></div>
-<div id="tcards" class="cards"></div></section>
-
-<section><h2>2 · Telegram fetch <span class="muted">(friend bot search → pick option, or own-channel file_id)</span></h2>
-<div class="row"><input id="tg_q" placeholder="movie / query"><input id="tg_bot" placeholder="@FriendsMovieBot (blank=default)"><button onclick="tgSearch()">Search bot</button></div>
-<div id="tg_opts" class="row"></div>
-<div class="row"><input id="tg_file" placeholder="channel file_id"><input id="tg_title" placeholder="title"><button class="ghost" onclick="tgFetch()">Fetch file_id</button></div>
-<pre id="tg_out">—</pre></section>
-
-<section><h2>3 · Prompt (trend → enhance)</h2>
-<div class="row"><input id="p_trend" placeholder='trend JSON (auto-filled by "AI version")'><input id="p_style" value="Cinematic" style="max-width:140px"><select id="p_ratio" style="max-width:100px"><option>9:16</option><option>16:9</option><option>1:1</option></select></div>
-<div class="row"><textarea id="p_raw" placeholder="raw prompt…"></textarea></div>
-<div class="row"><button onclick="fromTrend()">From trend</button><button onclick="enhance()">Enhance</button><span class="muted" id="p_id"></span></div>
-<pre id="p_out">—</pre></section>
-
-<section><h2>4 · Video</h2>
-<div class="row"><input id="v_pid" placeholder="prompt_id"><select id="v_prov" style="max-width:140px"><option>auto</option><option>slideshow</option><option>pexels</option></select><input id="v_dur" value="10" type="number" style="max-width:80px"><button onclick="genVideo()">Generate</button></div>
-<pre id="v_out">—</pre></section>
-
-<section><h2>5 · Clips → Package</h2>
-<div class="row">
-<input id="c_mid" placeholder="master_video_id or telegram source_id">
-<input id="c_n" value="3" type="number" min="1" max="10" title="Clip count" placeholder="Clips" style="max-width:70px">
-<input id="c_len" value="15" type="number" min="3" max="600" title="Duration in seconds (e.g. 15 for Shorts, 600 for 10m Facebook Watch)" placeholder="Length (sec)" style="max-width:110px">
-<select id="c_ratio" style="max-width:150px"><option value="9:16">9:16 (Reels/Shorts)</option><option value="16:9">16:9 (Facebook/YouTube)</option><option value="1:1">1:1 (Square)</option></select>
-<select id="c_strat" style="max-width:110px"><option value="auto">auto</option><option value="viral_hook">viral_hook</option><option value="scene">scene</option><option value="ai">ai</option></select>
-</div>
-<div class="row">
-<input id="c_th_text" placeholder="High-CTR Thumbnail text (e.g. PART 1 • UNBELIEVABLE 😱 / DO NOT MISS THIS)">
-<select id="c_sub" style="max-width:160px" title="Burned subtitles"><option value="hinglish" selected>Hinglish subs</option><option value="hi">Hindi (Devanagari)</option><option value="en">English subs</option><option value="none">No subtitles</option></select>
-<input id="c_outro" placeholder="Outro text (blank=none)" style="max-width:220px">
-<button onclick="genClips()">Generate clips</button>
-</div>
-<div class="row" style="gap:6px;flex-wrap:wrap">
-<span class="muted" style="align-self:center;font-size:12px">Viral Hooks:</span>
-<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='🔥 WAIT FOR THE END!'">🔥 WAIT FOR THE END!</button>
-<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='😱 HE REGRETTED THIS IMMEDIATELY'">😱 HE REGRETTED THIS</button>
-<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='💀 DO NOT WATCH ALONE...'">💀 DO NOT WATCH ALONE</button>
-<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='🤯 THE PLOT TWIST AT THE END'">🤯 THE PLOT TWIST</button>
-<button class="ghost" style="padding:3px 8px;font-size:11px" onclick="$('c_th_text').value='🎬 PART 1 • FULL STORY'">🎬 PART 1 • FULL STORY</button>
-</div>
-<div id="ccards" class="cards"></div>
-<div class="row"><input id="pkg_cid" placeholder="clip_id"><select id="pkg_plat" style="max-width:140px"><option>facebook</option><option>youtube</option><option>instagram</option><option>tiktok</option><option>telegram</option></select><button onclick="pkg()">Package</button></div>
-<div class="row"><input id="pkg_series" placeholder="series key (e.g. doraemon)"><input id="pkg_part" type="number" min="0" placeholder="part (0=auto)" style="max-width:120px"><input id="pkg_full" placeholder="full 10-min clip URL"></div>
-<pre id="pkg_out">—</pre></section>
-
-<section><h2>6 · Publish</h2>
-<div class="row"><input id="pub_cids" placeholder="clip_id,clip_id…"><select id="pub_type" style="max-width:110px"><option>now</option><option>best</option><option>custom</option></select><input id="pub_at" placeholder="ISO run_at (custom)"><label class="muted"><input type="checkbox" id="pub_dry" checked style="min-width:0"> dry_run</label><button onclick="publish()">Publish</button></div>
-<div class="row" id="plats"></div>
-<div class="row"><button class="ghost" onclick="listPosts()">Refresh posts</button></div>
-<pre id="pub_out">—</pre></section>
-
-<section><h2>7 · Analytics</h2>
-<div class="row"><button onclick="summary()">Dashboard summary</button><input id="a_pid" placeholder="post_id"><button class="ghost" onclick="refreshPost()">Refresh post</button></div>
-<pre id="a_out">—</pre></section>
-
-<section><h2>8 · Approvals <span class="muted">(real uploads need Approve; same state machine as Telegram)</span></h2>
-<div class="row"><button onclick="loadApprovals()">Refresh pending</button><button class="ghost" onclick="loadWorkflows()">Workflows</button></div>
-<div id="acards" class="cards"></div>
-<pre id="ap_out">—</pre></section>
-
-<section><h2>9 · Faceless AI Reels <span class="muted">(auto-trend → script → images → voice → reel → approval)</span></h2>
-<div class="row">
-<input id="fr_niche" value="mind-blowing science facts" placeholder="niche">
-<input id="fr_topic" placeholder="topic (blank = auto from trends)">
-<select id="fr_lang" style="max-width:130px"><option value="en">English</option><option value="hi">Hindi</option><option value="hinglish">Hinglish</option></select>
-<input id="fr_scenes" value="6" type="number" min="3" max="10" style="max-width:80px" title="Scenes">
-<input id="fr_secs" value="35" type="number" min="15" max="90" style="max-width:90px" title="Seconds">
-<select id="fr_plat" style="max-width:130px"><option>facebook</option><option>youtube</option><option>instagram</option></select>
-</div>
-<div class="row">
-<input id="fr_series" placeholder="series key (blank = no part number)">
-<input id="fr_full" placeholder="full clip URL (optional)">
-<label class="muted" style="align-self:center"><input type="checkbox" id="fr_trend" checked style="min-width:0"> auto-trend seeds</label>
-<label class="muted" style="align-self:center"><input type="checkbox" id="fr_auto" style="min-width:0"> auto-publish after render</label>
-</div>
-<div class="row"><textarea id="fr_seeds" placeholder="extra seeds, comma separated (optional)"></textarea></div>
-<div class="row"><button onclick="createReel()">Generate reel</button><button class="ghost" onclick="loadReels()">Refresh jobs</button><span class="muted" id="fr_stage">idle</span><span class="muted" id="fr_pct"></span></div>
-<div class="row" id="fr_progresswrap" style="display:none"><div style="background:#222736;border-radius:6px;height:14px;overflow:hidden;flex:1"><div id="fr_bar" style="background:linear-gradient(90deg,#3b82f6,#06b6d4);height:100%;width:0%;transition:width .3s"></div></div></div>
-<div id="frcards" class="cards"></div>
-<pre id="fr_out">—</pre>
-<div class="muted" style="font-size:12px">No image key → color cards; no voice key → silent captions. Add PEXELS_API_KEY / UNSPLASH_ACCESS_KEY / ELEVENLABS_API_KEY / SARVAM_API_KEY in .env for production quality.</div></section>
-</main>
-<script>
-const $=id=>document.getElementById(id);
-const api=()=>($("api").value||"").replace(/\/+$/,"")||location.origin;
-function save() {try{localStorage.setItem("hope_api",$("api").value)}catch(e){}}
-try{$("api").value=localStorage.getItem("hope_api")||location.origin}catch(e){}
-$("api").addEventListener("change",save);
-["youtube","instagram","tiktok","facebook","telegram"].forEach(p=>{const l=document.createElement("label");l.className="muted";l.innerHTML=`<input type="checkbox" value="${p}" ${p==="youtube"?"checked":""} style="min-width:0"> ${p}`;$("plats").appendChild(l)});
-async function call(path,opts){const r=await fetch(api()+path,opts);return r.json()}
-function show(id,j){$(id).textContent=typeof j==="string"?j:JSON.stringify(j,null,1).slice(0,4000)}
-async function health(){try{const j=await call("/healthz");$("hb").textContent=j.publishers?Object.entries(j.publishers).filter(([k,v])=>v).map(([k])=>k).join(",")||"no publishers":"ok";$("hb").className="pill ok"}catch(e){$("hb").textContent="down";$("hb").className="pill bad"}}
-let lastTrend=[];
-function card(t){return `<div class="card">${t.poster?`<img src="${t.poster}" loading="lazy">`:""}<b>${t.title||"?"}</b><div class="muted">${t.source||""} · ${t.year||""} · score ${t.score??""}</div><div class="row"><button onclick="useTrend('${t.id}')">AI version</button><button class="ghost" onclick="tgQuickById('${t.id}')">Telegram</button></div></div>`}
-function renderCards(el,items){$(el).innerHTML=items.map(card).join("")||'<span class="muted">no items (add API keys?)</span>'}
-async function trending(){const j=await call(`/api/trending?region=${$("t_region").value}&limit=${$("t_limit").value}`);lastTrend=j.data?.items||[];renderCards("tcards",lastTrend)}
-async function search(){const j=await call(`/api/search?q=${encodeURIComponent($("t_q").value)}`);lastTrend=j.data?.items||[];renderCards("tcards",lastTrend)}
-function useTrend(id){const t=lastTrend.find(x=>x.id===id);if(!t)return;$("p_trend").value=JSON.stringify({id:t.id,title:t.title,overview:t.overview||"",source:t.source});$("p_raw").value=`${t.title} — viral remake`;document.querySelectorAll("section")[2].scrollIntoView()}
-function tgQuick(title){$("tg_q").value=title;tgSearch()}
-function tgQuickById(id){const t=lastTrend.find(x=>x.id===id);if(t)tgQuick(t.title);}
-async function tgSearch(){const j=await call("/api/telegram/friend/search",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:$("tg_q").value,bot:$("tg_bot").value})});show("tg_out",j);const o=j.data?.result?.options||j.data?.options||[];$("tg_opts").innerHTML=o.slice(0,16).map(x=>`<button onclick="tgSelect('${j.data.id}','${x.key}')" style="margin:2px">${x.label.slice(0,50)}</button>`).join("")||'<span class="muted">no options found</span>';tgSearch.job=j.data?.id}
-async function tgSelect(job,key){
-$("tg_out").innerHTML=`<div style="margin:8px 0;padding:12px;background:#151822;border:1px solid #2e3548;border-radius:8px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><span style="font-weight:600;color:#60a5fa">⬇️ Downloading Movie from Telegram...</span><span id="tg_pct_txt" style="font-weight:bold;color:#38bdf8">0%</span></div><div style="background:#222736;border-radius:6px;height:18px;overflow:hidden;position:relative"><div id="tg_bar" style="background:linear-gradient(90deg,#3b82f6,#06b6d4);height:100%;width:0%;transition:width 0.3s ease"></div></div><div id="tg_checkpoint" class="muted" style="font-size:12px;margin-top:6px">Connecting to Telegram session & bot...</div></div>`;
-const pollTimer=setInterval(async()=>{try{const jRes=await call(`/api/jobs/${job}`);if(jRes&&jRes.data){const j=jRes.data;const pct=j.progress||0;const bar=$("tg_bar"),txt=$("tg_pct_txt"),chk=$("tg_checkpoint");if(bar)bar.style.width=Math.min(100,Math.max(0,pct))+"%";if(txt)txt.textContent=pct+"%";if(chk&&j.checkpoint)chk.textContent=j.checkpoint;if(j.status==="done"){clearInterval(pollTimer);if(bar){bar.style.width="100%";bar.style.background="#22c55e";}if(txt)txt.textContent="100%";if(chk)chk.innerHTML=`✅ <b>Downloaded:</b> ${j.result?.file||"Movie"} (${Math.round((j.result?.size||0)/(1024*1024))} MB) — Source ID filled in Section 5!`;if(j.result?.source_id){$("c_mid").value=j.result.source_id;}}else if(j.status==="failed"){clearInterval(pollTimer);if(bar)bar.style.background="#ef4444";if(chk)chk.textContent="❌ Failed: "+(j.error||"Download error");}}}catch(e){}},700);
-try{const res=await call("/api/telegram/friend/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({job_id:job,option_key:key})});if(res.data?.result?.source_id){$("c_mid").value=res.data.result.source_id;}}catch(err){clearInterval(pollTimer);$("tg_out").textContent="Request error: "+err;}}
-async function tgFetch(){show("tg_out",await call("/api/telegram/channel/fetch",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({file_id:$("tg_file").value,title:$("tg_title").value})}))}
-async function fromTrend(){let t={};try{t=JSON.parse($("p_trend").value||"{}")}catch(e){}const j=await call("/api/prompts/from-trend",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({trend:{id:t.id||"",title:t.title||"",overview:t.overview||"",source:t.source||""},style:$("p_style").value,ratio:$("p_ratio").value})});show("p_out",j);if(j.data?.prompt){$("p_id").textContent=j.data.prompt.id;$("v_pid").value=j.data.prompt.id;$("p_raw").value=j.data.suggestion||$("p_raw").value}}
-async function enhance(){const j=await call("/api/prompts/enhance",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({raw:$("p_raw").value,trend_context:$("p_trend").value.slice(0,400),style:$("p_style").value,ratio:$("p_ratio").value})});show("p_out",j);if(j.data?.prompt){$("p_id").textContent=j.data.prompt.id;$("v_pid").value=j.data.prompt.id}}
-async function genVideo(){const j=await call("/api/videos/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt_id:$("v_pid").value,provider:$("v_prov").value,duration:+$("v_dur").value,ratio:$("p_ratio").value})});show("v_out",j);const jid=j.data?.id;if(!jid)return;const timer=setInterval(async()=>{try{const s=await call(`/api/videos/jobs/${jid}`);const d=s.data||{};if(d.status==="queued"||d.status==="running"){show("v_out",{...s,data:{...d,checkpoint:`${d.status} ${d.progress||0}%`}});return}clearInterval(timer);show("v_out",s);if(d.status==="done"&&d.result?.master_video_id)$("c_mid").value=d.result.master_video_id}catch(err){clearInterval(timer);show("v_out",{success:false,error:String(err)})}},5000)}
-async function genClips(){const len=+$("c_len").value||15;const sub=$("c_sub").value;const j=await call("/api/clips/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({master_video_id:$("c_mid").value,count:+$("c_n").value||3,min_len:len,max_len:len,ratio:$("c_ratio").value||"9:16",strategy:$("c_strat").value,thumbnail_text:$("c_th_text").value||"",subtitles:sub!=="none",subtitle_lang:sub==="none"?"hinglish":sub,outro_text:$("c_outro").value||""})});const ids=j.data?.result?.clip_ids||[];const l=ids.length?await call(`/api/clips?master_video_id=${$("c_mid").value}`):null;const items=(l?.data?.items)||[];$("ccards").innerHTML=items.map(c=>{const vurl=(c.s3_url||"").startsWith("http")?c.s3_url:api()+c.s3_url;const thurl=c.thumb?((c.thumb.startsWith("http")?c.thumb:api()+c.thumb)):"";return `<div class="card">${thurl?`<div style="position:relative"><img src="${thurl}" style="width:100%;border-radius:6px;margin-bottom:6px" alt="thumbnail"><span style="position:absolute;bottom:12px;left:6px;background:rgba(0,0,0,0.75);color:#ffe600;font-size:10px;font-weight:bold;padding:2px 6px;border-radius:4px">HIGH-CTR THUMBNAIL</span></div>`:""}<b>${c.title}</b><div class="muted">${c.start}s–${c.end}s · score ${c.score}</div><div>${(c.hashtags||[]).map(h=>`<span class="tag">#${h}</span>`).join("")}</div><div class="row"><button onclick="pickClip('${c.id}')">Package</button><a href="${vurl}" target="_blank" class="muted">video</a>${thurl?`<a href="${thurl}" target="_blank" class="muted" style="color:#ffe600">thumb</a>`:""}</div></div>`}).join("");if(!ids.length)show("pkg_out",j)}
-$("c_ratio").addEventListener("change",e=>{$("c_len").value=(e.target.value==="16:9")?600:15});
-function pickClip(id){$("pkg_cid").value=id}
-async function pkg(){const part=+$("pkg_part").value||0;show("pkg_out",await call(`/api/clips/${$("pkg_cid").value}/package`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({platform:$("pkg_plat").value,series:$("pkg_series").value||"",part,full_url:$("pkg_full").value||""})}))}
-async function loadApprovals(){
-const j=await call("/api/approvals?state=AWAITING_APPROVAL");$("ap_out").textContent=JSON.stringify(j,null,1).slice(0,4000);
-const items=j.data?.items||[];$("acards").innerHTML=items.map(a=>{const vurl=(a.s3_url||"").startsWith("http")?a.s3_url:api()+(a.s3_url||"");return `<div class="card"><b>${a.title||a.clip_id.slice(0,8)}</b><div class="muted">${a.duration||"?"}s · ${a.state}</div><div class="muted">${(a.description||"").slice(0,180)}</div><div class="row"><button onclick="appr('${a.clip_id}','approve')">Approve</button><button class="ghost" onclick="appr('${a.clip_id}','reject')">Reject</button><button class="ghost" onclick="appr('${a.clip_id}','regenerate')">Regenerate</button><a class="muted" href="${vurl}" target="_blank">video</a></div><div class="muted">${a.clip_id}</div></div>`}).join("")||'<span class="muted">nothing waiting for approval</span>'}
-async function appr(id,action){const j=await call(`/api/clips/${id}/${action}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(action==="regenerate"?{strategy:"scene",subtitles:true,subtitle_lang:"hinglish"}:{})});show("ap_out",j);loadApprovals()}
-async function loadWorkflows(){show("ap_out",await call("/api/workflows"))}
-function selPlats(){return [...document.querySelectorAll("#plats input:checked")].map(x=>x.value)}
-async function publish(){show("pub_out",await call("/api/publish",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({clip_ids:$("pub_cids").value.split(",").map(s=>s.trim()).filter(Boolean),platforms:selPlats(),schedule_type:$("pub_type").value,run_at:$("pub_at").value,dry_run:$("pub_dry").checked})}))}
-async function listPosts(){show("pub_out",await call("/api/posts"))}
-async function summary(){show("a_out",await call("/api/analytics"))}
-async function refreshPost(){show("a_out",await call("/api/analytics/refresh",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({post_id:$("a_pid").value})}))}
-function frEsc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
-function frCard(d){const url=d.video_url||d.result?.video_url||"";const full=url.startsWith("http")?url:api()+url;const st=d.state||"";return `<div class="card"><b>${frEsc(d.title||d.movie_title||"Faceless reel")}</b><div class="muted">${frEsc(st)} · ${d.progress||0}% ${frEsc(d.stage||"")}</div>${d.error?`<div class="muted" style="color:#f87171">${frEsc(d.error)}</div>`:""}${url?`<div><a class="muted" href="${full}" target="_blank">video</a></div>`:""}<div class="row">${st==="AWAITING_CLIP_APPROVAL"?`<button onclick="publishReel('${d.job_id}')">Approve & Publish</button>`:""}${st==="FAILED"?`<button class="ghost" onclick="retryReel('${d.job_id}')">Retry</button>`:""}${d.clip_id?`<button class="ghost" onclick="$('pkg_cid').value='${d.clip_id}'">Use clip</button>`:""}</div><div class="muted">${frEsc(d.job_id)}</div></div>`}
-async function loadReels(){const j=await call("/api/faceless/reels?limit=20");$("frcards").innerHTML=(j.data?.items||[]).map(frCard).join("")||'<span class="muted">no faceless jobs yet</span>';show("fr_out",j)}
-async function createReel(){const seeds=$("fr_seeds").value.split(",").map(s=>s.trim()).filter(Boolean);const body={niche:$("fr_niche").value,topic:$("fr_topic").value,language:$("fr_lang").value,scenes:+$("fr_scenes").value,seconds:+$("fr_secs").value,platform:$("fr_plat").value,series:$("fr_series").value,full_url:$("fr_full").value,auto_trend:$("fr_trend").checked,auto_publish:$("fr_auto").checked,seeds};const j=await call("/api/faceless/reels",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});show("fr_out",j);if(j.data?.job_id){$("fr_progresswrap").style.display="flex";$("fr_bar").style.width="0%";$("fr_pct").textContent="0%";$("fr_stage").textContent="queued";pollReel(j.data.job_id)}}
-async function pollReel(id){for(let i=0;i<160;i++){await new Promise(r=>setTimeout(r,3000));const j=await call(`/api/faceless/reels/${id}`);const d=j.data||{};const pct=d.progress||0;$("fr_bar").style.width=pct+"%";$("fr_pct").textContent=pct+"%";$("fr_stage").textContent=(d.stage||d.state||"")+(d.error?" — "+d.error:"");if(["AWAITING_CLIP_APPROVAL","COMPLETED","FAILED","CANCELLED"].includes(d.state)){show("fr_out",j);loadReels();return}}}
-async function publishReel(id){if(!confirm("Approve and publish this reel to Facebook now?"))return;show("fr_out",await call(`/api/faceless/reels/${id}/publish`,{method:"POST"}));loadReels()}
-async function retryReel(id){show("fr_out",await call(`/api/faceless/reels/${id}/retry`,{method:"POST"}));pollReel(id)}
-loadReels().catch(()=>{});
-health();
-</script>
+  <a class="skip-link" href="#workspace">Skip to workspace</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <a class="brand" href="#/overview" aria-label="Hope overview"><span class="brand-mark" aria-hidden="true">H</span><span><strong>Hope</strong><small>Media operations</small></span></a>
+      <nav id="primary-nav"></nav>
+      <div class="sidebar-foot"><span id="side-connection" class="connection"><span class="status-dot" aria-hidden="true"></span>Connecting</span><span class="key-hint"><kbd>/</kbd> Search jobs</span></div>
+    </aside>
+    <div class="app-main">
+      <header class="command-bar">
+        <button id="nav-toggle" class="icon-button mobile-only" type="button" aria-label="Open navigation" aria-expanded="false"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+        <div class="breadcrumbs" id="breadcrumbs" aria-label="Breadcrumb"></div>
+        <label class="api-field" for="api-base"><span>API</span><input id="api-base" name="api_base" type="url" spellcheck="false" autocomplete="off" aria-label="API base URL"></label>
+        <span id="connection" class="connection"><span class="status-dot" aria-hidden="true"></span>Connecting</span>
+        <button id="refresh-view" class="button secondary compact" type="button">Refresh</button>
+      </header>
+      <main id="workspace" tabindex="-1"></main>
+    </div>
+  </div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <div id="live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  <script type="module" src="/assets/js/app.js"></script>
 </body>
 </html>

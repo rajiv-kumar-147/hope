@@ -33,7 +33,8 @@ class RegenerateIn(BaseModel):
     subtitle_lang: str = "hinglish"
 
 
-def _out(a: ClipApproval, clip: Clip | None = None) -> dict:
+def _out(a: ClipApproval, clip: Clip | None = None,
+         workflow: WorkflowJob | None = None) -> dict:
     data = {"clip_id": a.clip_id, "workflow_job_id": a.workflow_job_id,
             "position": a.position, "state": a.state,
             "approved_by": a.approved_by,
@@ -44,6 +45,8 @@ def _out(a: ClipApproval, clip: Clip | None = None) -> dict:
                      "hashtags": clip.hashtags, "s3_url": clip.s3_url,
                      "thumb": clip.thumb,
                      "duration": round((clip.end or 0) - (clip.start or 0), 2)})
+    if workflow is not None:
+        data["workflow_kind"] = str((workflow.payload or {}).get("kind") or "")
     return data
 
 
@@ -63,7 +66,11 @@ async def list_approvals(state: str = Query(default=""),
         for a in rows:
             clip = (await db.execute(
                 select(Clip).where(Clip.id == a.clip_id))).scalars().first()
-            out.append(_out(a, clip))
+            workflow = None
+            if a.workflow_job_id:
+                workflow = (await db.execute(select(WorkflowJob).where(
+                    WorkflowJob.id == a.workflow_job_id))).scalars().first()
+            out.append(_out(a, clip, workflow))
         return ok({"count": len(out), "items": out})
     except Exception as exc:
         return fail("approvals_failed", str(exc)[:500])
@@ -77,7 +84,11 @@ async def get_approval(clip_id: str, db: AsyncSession = Depends(get_db)):
             return fail("not_found", "no approval row for clip")
         clip = (await db.execute(
             select(Clip).where(Clip.id == clip_id))).scalars().first()
-        return ok(_out(a, clip))
+        workflow = None
+        if a.workflow_job_id:
+            workflow = (await db.execute(select(WorkflowJob).where(
+                WorkflowJob.id == a.workflow_job_id))).scalars().first()
+        return ok(_out(a, clip, workflow))
     except Exception as exc:
         return fail("approval_failed", str(exc)[:500])
 

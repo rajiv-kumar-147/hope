@@ -205,7 +205,9 @@ def start_scheduler():
                   replace_existing=True, max_instances=2, misfire_grace_time=300)
     sched.add_job(process_video_jobs, "interval", minutes=2, id="video-jobs",
                   replace_existing=True, max_instances=1, misfire_grace_time=120)
-    if s.CREDENTIALS_VALIDATION_ENABLED:
+    if (s.CREDENTIALS_VALIDATION_ENABLED
+            and bool(getattr(
+                s, "CREDENTIALS_VALIDATION_SCHEDULE_ENABLED", False))):
         sched.add_job(
             validate_pool, "interval",
             minutes=max(5, int(s.CREDENTIALS_VALIDATION_INTERVAL_MINUTES)),

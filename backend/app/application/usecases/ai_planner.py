@@ -150,6 +150,23 @@ async def _ask(text: str, s) -> str:
                 return await with_credential(
                     "cerebras", s.CEREBRAS_API_KEY,
                     lambda key: sw._cerebras(prompt, key, s.CEREBRAS_SCRIPT_MODEL))
+            if name == "nvidia":
+                return await with_credential(
+                    "nvidia", getattr(s, "NVIDIA_API_KEY", ""),
+                    lambda key: sw._nvidia(
+                        prompt, key, getattr(
+                            s, "NVIDIA_SCRIPT_MODEL",
+                            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
+                        max_tokens=600, json_mode=True,
+                        fallbacks=getattr(s, "NVIDIA_SCRIPT_MODEL_FALLBACKS", "")))
+            if name == "nova":
+                return await with_credential(
+                    "nova", getattr(s, "NOVA_API_KEY", ""),
+                    lambda key: sw._nova(
+                        prompt, key, getattr(
+                            s, "NOVA_SCRIPT_MODEL", "nova-2-lite-v1"),
+                        max_tokens=600, json_mode=True,
+                        fallbacks=getattr(s, "NOVA_SCRIPT_MODEL_FALLBACKS", "")))
         except Exception as exc:
             last = exc
             continue

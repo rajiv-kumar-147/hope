@@ -1,9 +1,9 @@
 """Structured short-form script writer with variety memory.
 
 Pipeline:
-  angle bank -> ideation (8 scored candidates) -> script (top angle)
-  -> similarity gate (regenerate if it repeats a recent reel)
-  -> randomized template (never the same canned script twice)
+  angle bank -> ideation -> two complete scripts -> deterministic lint
+  -> Script Doctor review/rewrite -> re-grade -> select the stronger script
+  -> randomized template fallback (never the same canned script twice)
 
 Providers (first configured wins, then fallback):
   groq -> gemini -> cohere -> cerebras -> deterministic template
@@ -25,11 +25,18 @@ import httpx
 from app.application.usecases.reel_angles import (language_key, max_similarity,
                                                   pick_angle)
 from app.core.config import get_settings
+from app.infrastructure.ai.script_quality import (deterministic_rubric,
+                                                   formula_bank, hook_score,
+                                                   lint_script, rubric_score)
 from app.infrastructure.credentials.runtime import with_credential
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 _CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
 _COHERE_URL = "https://api.cohere.com/v2/chat"
+_NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+_NOVA_URL = "https://api.nova.amazon.com/v1/chat/completions"
+_MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
+_UPSTAGE_URL = "https://api.upstage.ai/v1/chat/completions"
 
 _BAD_CHARS = {"\ufffd": "", "\u2011": "-", "\u2013": "-", "\u2014": "-",
               "\u00a0": " ", "\u200b": "", "\u200c": "", "\u200d": ""}
@@ -119,10 +126,14 @@ def _normalize_candidates(data: dict | list, language: str) -> list[dict]:
             "emotion": _tidy(item.get("emotion") or "")[:32],
             "audience": _tidy(item.get("audience") or "")[:64],
             "why": _tidy(item.get("why") or "")[:240],
+            "formula": _tidy(item.get("formula") or "")[:64],
         }
-        out.append(_score_candidate(candidate))
+        scored = _score_candidate(candidate)
+        scored["hook_score"] = hook_score(hook, language)["score"]
+        out.append(scored)
         seen.append(probe)
-    out.sort(key=lambda c: c.get("total", 0.0), reverse=True)
+    out.sort(key=lambda c: (c.get("hook_score", 0) >= 50,
+                            c.get("total", 0.0)), reverse=True)
     return out
 
 
@@ -149,9 +160,26 @@ Language: {language}
 Language rule: write angle, title and hook in {language}. Hindi must use Devanagari, not Roman.
 {_avoid_line(avoid)}
 Generate {candidates} DISTINCT executions of this same angle. Each execution must use a
-different example, number, story, or framing. Use at least four different archetypes from:
-{", ".join(_ARCHETYPES)}.
+different example, number, story, or framing, and a different hook formula below.
+Use at least four different archetypes from:
+{", ".join(_ARCHETYPES)}
 The audience is Indian 18-30 year olds: students, first-jobbers and young professionals.
+
+Hook formula bank (pick one per candidate; replace every {{placeholder}} with a
+real, specific noun, number, name or amount from the topic):
+{formula_bank()}
+
+Every hook must pass these measured checks:
+- 5-12 spoken words.
+- One concrete marker: a number, currency amount, percentage, date, quoted line,
+  or named tool/brand/place.
+- One stakes word (stop, never, wrong, mistake, secret, lost, wasted, nobody,
+  fix, truth, trap, before, instead, save).
+- Payload word (number or stakes word) inside the first 3 words.
+- Spoken to "you" or an imperative; never open with "Hey / So / Today / Basically".
+- No "stop scrolling", "welcome back", "hello guys", "in this video", hashtags,
+  emoji, or clickbait with no substance.
+
 Score every candidate honestly from 0-10 on curiosity, specificity, emotion,
 save_worthiness and audience_fit. A generic "work hard" line must score low.
 
@@ -161,10 +189,11 @@ Return STRICT JSON only:
     {{
       "angle": "one specific, concrete angle in one sentence",
       "title": "clickable title, max 80 chars",
-      "hook": "first spoken line, under 12 words, pattern interrupt",
+      "hook": "first spoken line, 5-12 words, filled hook formula",
       "archetype": "one of the archetypes above",
       "emotion": "curiosity|relief|regret|hope|pride|fear|urgency|surprise",
       "audience": "students|young professionals|couples|parents|beginners|everyone",
+      "formula": "which hook formula from the bank was used",
       "why": "why this can go viral in one short line",
       "scores": {{"curiosity": 0, "specificity": 0, "emotion": 0,
                   "save_worthiness": 0, "audience_fit": 0}}
@@ -175,6 +204,9 @@ Return STRICT JSON only:
 Rules:
 - No two candidates may make the same promise.
 - Use one concrete number, technique, example or mini-story per candidate.
+- Keep every number consistent with the topic's own figure; if you state a
+  monthly or yearly total, the arithmetic (daily x 30, monthly x 12) must be
+  correct.
 - No medical cures, guaranteed income, fake claims, or copied creator scripts.
 - Do not mention the recently used titles/hooks above.
 """
@@ -200,23 +232,54 @@ def _script_prompt(topic: str, niche: str, language: str, scenes: int,
                        f"Best candidate title: {chosen_title}\n")
     budget = max(45, min(240, int(seconds * 2.2)))
     per = max(10, budget // max(1, scenes))
+    beat = max(2.5, round(seconds / max(1, scenes), 1))
     return f"""You are a short-form video writer. Write an original, monetizable faceless reel.
 
 Selected angle (do not change the core promise): {angle}
 Niche: {niche}
 Topic: {topic or niche}
 Language: {language}
-Language rule: write EVERY field (title, hook, narration, on_screen, caption) in {language}.
+Language rule: write title, hook, narration, on_screen and caption in {language}.
 For Hindi use Devanagari script, not Roman/English; only unavoidable brand names may stay English.
-Target length: {seconds} seconds ({budget} spoken words maximum)
-Scenes: exactly {scenes}
+image_prompt is the exception: ALWAYS English.
+Target length: {seconds} seconds. Spoken budget: {budget} words maximum total,
+at most {per} words per scene. Scenes: exactly {scenes}; about {beat}s per beat.
+
+Structure (measured):
+- Scene 1 = HOOK. Its narration must OPEN with the exact "hook" string,
+  copied character-for-character, then continue. Never paraphrase it there.
+- Hook: 5-12 spoken words. Fill one formula from the bank below with a concrete
+  number/amount/name and one stakes word (stop, never, wrong, mistake, secret,
+  lost, wasted, nobody, fix, truth, trap, before, instead, save). Put the
+  payload (number or stakes word) inside the first 3 words.
+- Never open with "Hey / So / Today / Basically"; never use "stop scrolling",
+  "welcome back", "hello guys", "in this video", hashtags or emoji.
+- Scenes 2..{max(1, scenes - 1)}: one beat each, open a curiosity loop or advance one
+  concrete example. A mid-reel scene must contain a real number, name, amount or
+  mini-story. No filler, no repeated sentence, no generic "work hard" lines.
+- Last scene: one clear CTA (save / follow / comment / share) and literally
+  repeat one 4+ letter word from the hook so the reel loops. Only one ask.
+- on_screen: bold ALL-CAPS caption, max 6 words, no emoji, no hashtags.
+- image_prompt: English, photorealistic vertical 9:16 photo for each scene
+  (subject, action, setting, lighting, camera). Safe for work, fully clothed,
+  modest, non-sexual, no nudity, no text, no logos.
+- caption: Facebook caption, 1-2 sentences + a question or save CTA, max 300 chars.
+- Numbers must add up exactly. If the topic names a figure, that figure is
+  fixed: build the daily/monthly/yearly numbers from it and repeat it in the
+  narration. Derive daily x 30 = monthly and monthly x 12 = yearly (or daily x
+  365 = yearly) out loud. The caption may only repeat a figure that already
+  appears in the narration; never invent a new total in the caption.
+
+Hook formula bank (pick one; replace every {{placeholder}} with something real):
+{formula_bank()}
+
 {chosen_line}{seed_line}{feedback_line}{_avoid_line(avoid)}
 Return STRICT JSON only (no markdown, no commentary):
 {{
   "title": "clickable title, max 80 chars, curiosity gap",
-  "hook": "spoken first line under 12 words, must match the first scene",
+  "hook": "spoken first line, 5-12 words; copy it verbatim into scene 1",
   "scenes": [
-    {{"narration": "1-2 short spoken sentences, at most {per} words",
+    {{"narration": "starts with the exact hook text, then 1 more short sentence; at most {per} words total",
       "image_prompt": "cinematic vertical 9:16 photo prompt, safe for work, fully clothed, modest, non-sexual, no nudity, no text, no logos",
       "on_screen": "short bold caption, max 6 words"}}
   ],
@@ -224,26 +287,173 @@ Return STRICT JSON only (no markdown, no commentary):
   "hashtags": ["5-8", "lowercase", "tags"]
 }}
 
-Viral rules:
-- First sentence is a pattern interrupt. First scene must match "hook" exactly.
-- Put one concrete number, name, technique, or mini-story in the first half.
-- No generic platitudes like "work hard", "believe in yourself", "never give up",
-  "mehnat karo", "sapne dekho", "kamyabi milegi". Make a specific claim instead.
-- Every scene must open a loop or give a reason to keep watching.
-- The last scene must end with a save/follow/comment CTA connected to the angle.
-- No medical cures, guaranteed income, fake claims, copyrighted characters,
+Reject rules (these fail review and get rewritten):
+- hook over 12 words or scoring under 50/100 on the checks above.
+- scene 1 not opening with the exact hook.
+- generic platitudes: "work hard", "believe in yourself", "never give up",
+  "mehnat karo", "sapne dekho", "kamyabi milegi".
+- Hindi script in image_prompt; emoji anywhere.
+- total narration over {budget} words or any scene over {per} words.
+- no CTA in the last scene, or more than one ask.
+- wrong arithmetic: a daily amount that does not multiply into the stated
+  monthly/yearly total, a caption figure the narration never says, or a
+  topic figure that is ignored or contradicted.
+- medical cures, guaranteed income, fake claims, copyrighted characters,
   celebrities, logos, or movie stills.
-- image_prompt must describe a photorealistic, safe-for-work scene: fully clothed
-  people, modest clothing, non-sexual, no nudity, no cleavage, no lingerie,
-  no bikini, no revealing outfits, no suggestive poses, no text.
-- Total narration across all scenes must be at most {budget} words; each scene at
-  most {per} words. Keep it fast and punchy.
+"""
+
+
+def _doctor_prompt(script: dict, topic: str, language: str, scenes: int,
+                   seconds: int, lint_issues: list[str], *,
+                   allow_rewrite: bool = True) -> str:
+    rewrite_rule = (
+        "Rewrite the complete script when any component can materially improve."
+        if allow_rewrite else
+        "Grade only. Set rewritten_script to null and do not rewrite anything.")
+    return f"""You are a strict short-form Script Doctor. Evaluate this draft for
+retention and factual safety. Scores are 0-10 and must be honest.
+
+Topic: {topic}
+Language: {language}
+Target: exactly {scenes} scenes, about {seconds} seconds
+Deterministic failures: {json.dumps(lint_issues, ensure_ascii=False)}
+Draft JSON: {json.dumps(script, ensure_ascii=False)}
+
+Weights: hook 30%, curiosity 15%, pacing 15%, specificity 15%, payoff 15%,
+accuracy 10%. Generic motivation, unsupported claims, inconsistent numbers,
+slow openings and filler must score low. Keep image_prompt in English.
+{rewrite_rule}
+
+Return STRICT JSON only:
+{{
+  "rubric": {{"hook": 0, "curiosity": 0, "pacing": 0,
+               "specificity": 0, "payoff": 0, "accuracy": 0}},
+  "issues": ["specific weakness"],
+  "rewritten_script": {{
+    "title": "...", "hook": "...", "scenes": [
+      {{"narration": "...", "image_prompt": "English prompt",
+        "on_screen": "..."}}
+    ], "caption": "...", "hashtags": ["..."]
+  }}
+}}
+
+If no rewrite is needed, rewritten_script must be null. A rewrite must preserve
+the topic, language, exact scene count and every verifiable number. Do not add
+facts that are not already supported by the draft.
 """
 
 
 # ---------------------------------------------------------------------------
 # Provider calls
 # ---------------------------------------------------------------------------
+
+def _model_chain(primary: str, fallbacks: str,
+                 defaults: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    for item in [primary, *(str(fallbacks or "").split(",")), *defaults]:
+        model = str(item or "").strip()
+        if model and model not in out:
+            out.append(model)
+    return out
+
+
+async def _nvidia(prompt: str, key: str, model: str, *,
+                  temperature: float = 0.75, top_p: float = 0.95,
+                  presence_penalty: float = 0.3, max_tokens: int = 2600,
+                  json_mode: bool = True, fallbacks: str = "") -> str:
+    if not key:
+        raise RuntimeError("NVIDIA_API_KEY not configured")
+    chain = _model_chain(model, fallbacks, (
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "qwen/qwen4-35b-a3b", "nvidia/nemotron-3.5-super-vl-120b-a12b"))
+    # NVIDIA's reasoning models spend hidden tokens before the answer, so
+    # triple the budget and fall through the chain when content comes back
+    # empty (finish_reason=length while still in reasoning).
+    budget = max(2048, min(12288, int(max_tokens) * 3))
+    last: Exception | None = None
+    async with httpx.AsyncClient(timeout=150) as c:
+        for name in chain:
+            body = {"model": name, "temperature": temperature, "top_p": top_p,
+                    "max_tokens": budget,
+                    "messages": [{"role": "user", "content": prompt}]}
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
+            if presence_penalty is not None:
+                body["presence_penalty"] = presence_penalty
+            try:
+                r = await c.post(_NVIDIA_URL,
+                                 headers={"Authorization": f"Bearer {key}"},
+                                 json=body)
+                if r.status_code == 400 and "response_format" in r.text:
+                    body.pop("response_format", None)
+                    r = await c.post(
+                        _NVIDIA_URL, headers={"Authorization": f"Bearer {key}"},
+                        json=body)
+                if r.status_code == 400 and "presence_penalty" in r.text:
+                    body.pop("presence_penalty", None)
+                    r = await c.post(
+                        _NVIDIA_URL, headers={"Authorization": f"Bearer {key}"},
+                        json=body)
+                r.raise_for_status()
+                choice = (r.json().get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                text = str(msg.get("content") or "").strip()
+                if text:
+                    return text
+                last = RuntimeError(
+                    f"{name}: empty content (finish={choice.get('finish_reason')})")
+            except httpx.HTTPStatusError as exc:
+                last = exc
+                code = exc.response.status_code
+                # Auth, rate-limit and server errors belong to the key/pool,
+                # not the model chain: let with_credential cool and rotate.
+                if code not in (400, 404):
+                    raise
+            except Exception as exc:
+                last = exc
+    raise last or RuntimeError("nvidia returned empty content")
+
+
+async def _nova(prompt: str, key: str, model: str, *,
+                temperature: float = 0.75, top_p: float = 0.95,
+                presence_penalty: float = 0.3, max_tokens: int = 2200,
+                json_mode: bool = True, fallbacks: str = "") -> str:
+    if not key:
+        raise RuntimeError("NOVA_API_KEY not configured")
+    chain = _model_chain(model, fallbacks, (
+        "nova-2-lite-v1", "nova-pro-v1", "nova-micro-v1"))
+    # Amazon Nova rejects response_format on these models; strict JSON is
+    # requested in the prompt and _clean_json strips any fences.
+    del json_mode, presence_penalty
+    last: Exception | None = None
+    async with httpx.AsyncClient(timeout=90) as c:
+        for name in chain:
+            body = {"model": name, "temperature": temperature, "top_p": top_p,
+                    "max_tokens": int(max_tokens),
+                    "messages": [{"role": "user", "content": prompt}]}
+            try:
+                r = await c.post(_NOVA_URL,
+                                 headers={"Authorization": f"Bearer {key}"},
+                                 json=body)
+                if r.status_code == 400 and "top_p" in r.text:
+                    body.pop("top_p", None)
+                    r = await c.post(
+                        _NOVA_URL, headers={"Authorization": f"Bearer {key}"},
+                        json=body)
+                r.raise_for_status()
+                msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+                text = str(msg.get("content") or "").strip()
+                if text:
+                    return text
+                last = RuntimeError(f"{name}: empty content")
+            except httpx.HTTPStatusError as exc:
+                last = exc
+                if exc.response.status_code not in (400, 404):
+                    raise
+            except Exception as exc:
+                last = exc
+    raise last or RuntimeError("nova returned empty content")
+
 
 async def _groq(prompt: str, key: str, model: str, *,
                 temperature: float = 0.75, top_p: float = 0.95,
@@ -340,6 +550,45 @@ async def _cohere(prompt: str, key: str, model: str, *,
     return str(content or "")
 
 
+async def _openai_compat(url: str, label: str, prompt: str, key: str,
+                         model: str, *, temperature: float = 0.75,
+                         top_p: float = 0.95, presence_penalty: float = 0.3,
+                         max_tokens: int = 2200, json_mode: bool = True) -> str:
+    """Generic OpenAI-compatible chat completion (Mistral, Upstage, ...)."""
+    if not key:
+        raise RuntimeError(f"{label.upper()}_API_KEY not configured")
+    body = {"model": model, "temperature": temperature, "top_p": top_p,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}]}
+    if presence_penalty is not None:
+        body["presence_penalty"] = presence_penalty
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    async with httpx.AsyncClient(timeout=90) as c:
+        r = await c.post(url, headers={"Authorization": f"Bearer {key}"},
+                         json=body)
+        if r.status_code == 400 and "response_format" in r.text:
+            body.pop("response_format", None)
+            r = await c.post(url, headers={"Authorization": f"Bearer {key}"},
+                             json=body)
+        r.raise_for_status()
+        msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+        text = msg.get("content") or ""
+        if not text.strip():
+            raise RuntimeError(f"{label} returned empty content")
+        return text
+
+
+async def _mistral(prompt: str, key: str, model: str, **kwargs) -> str:
+    return await _openai_compat(_MISTRAL_URL, "mistral", prompt, key, model,
+                                **kwargs)
+
+
+async def _upstage(prompt: str, key: str, model: str, **kwargs) -> str:
+    return await _openai_compat(_UPSTAGE_URL, "upstage", prompt, key, model,
+                                **kwargs)
+
+
 def _providers(settings) -> list[str]:
     return [p.strip().lower() for p in (settings.SCRIPT_PROVIDERS or "").split(",")
             if p.strip()]
@@ -373,6 +622,34 @@ async def _call_provider(name: str, prompt: str, settings, *,
             "cerebras", getattr(settings, "CEREBRAS_API_KEY", ""),
             lambda key: _cerebras(prompt, key, getattr(
                 settings, "CEREBRAS_SCRIPT_MODEL", "gpt-oss-120b"), **common))
+    if name == "nvidia":
+        return await with_credential(
+            "nvidia", getattr(settings, "NVIDIA_API_KEY", ""),
+            lambda key: _nvidia(
+                prompt, key, getattr(
+                    settings, "NVIDIA_SCRIPT_MODEL",
+                    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
+                fallbacks=getattr(settings, "NVIDIA_SCRIPT_MODEL_FALLBACKS", ""),
+                **common))
+    if name == "nova":
+        return await with_credential(
+            "nova", getattr(settings, "NOVA_API_KEY", ""),
+            lambda key: _nova(
+                prompt, key, getattr(
+                    settings, "NOVA_SCRIPT_MODEL", "nova-2-lite-v1"),
+                fallbacks=getattr(settings, "NOVA_SCRIPT_MODEL_FALLBACKS", ""),
+                **common))
+    if name == "mistral":
+        return await with_credential(
+            "mistral", getattr(settings, "MISTRAL_API_KEY", ""),
+            lambda key: _mistral(prompt, key, getattr(
+                settings, "MISTRAL_SCRIPT_MODEL", "mistral-small-latest"),
+                **common))
+    if name == "upstage":
+        return await with_credential(
+            "upstage", getattr(settings, "UPSTAGE_API_KEY", ""),
+            lambda key: _upstage(prompt, key, getattr(
+                settings, "UPSTAGE_SCRIPT_MODEL", "solar-mini4"), **common))
     raise RuntimeError(f"unknown script provider {name}")
 
 
@@ -421,7 +698,10 @@ async def _ideate(topic: str, niche: str, language: str, angle: str,
     best = candidates[0]
     top = [c for c in candidates
            if float(c.get("total", 0)) >= float(best.get("total", 0)) - 1.0]
-    return dict(rng.choice(top or [best])), provider, ""
+    # Prefer candidates whose hook clears the measured bar; fall back to the
+    # score-ranked pool when none of the model's hooks pass.
+    passing = [c for c in top if int(c.get("hook_score", 0)) >= 50]
+    return dict(rng.choice(passing or top or [best])), provider, ""
 
 
 # ---------------------------------------------------------------------------
@@ -779,10 +1059,112 @@ def _scene_beats(scenes: int, hook: str, pools: dict[str, list[str]],
     return core[:scenes]
 
 
+_MONEY_TOPIC_RE = re.compile(
+    r"(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d+)?)\s*"
+    r"(k|lakh|lakhs|crore|crores|million|mn)?\s*"
+    r"(rupees?|rupaye|rs\.?|inr|dollars?|usd)\b", re.I)
+_MONEY_MULT = {"k": 1000, "lakh": 100000, "lakhs": 100000,
+               "crore": 10000000, "crores": 10000000,
+               "million": 1000000, "mn": 1000000}
+
+
+def _money_amount(value: float) -> str:
+    if abs(value - round(value)) < 0.01:
+        return f"{int(round(value)):,}"
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _money_template(topic: str, niche: str, scenes: int,
+                    language: str) -> dict | None:
+    """Exact arithmetic fallback for English money topics with a stated rate.
+
+    This keeps the pipeline useful when every LLM draft fails numeric lint.
+    The topic figure remains authoritative and all other values are derived
+    with the same daily x 30 x 12 convention required by the prompt.
+    """
+    if language_key(language) != "en":
+        return None
+    text = str(topic or "")
+    match = _MONEY_TOPIC_RE.search(text)
+    if not match:
+        return None
+    value = float(match.group(1).replace(",", ""))
+    value *= _MONEY_MULT.get((match.group(2) or "").lower(), 1)
+    low = text.lower()
+    if re.search(r"\b(year|yearly|annual|annum)\b", low):
+        annual, monthly = value, value / 12
+        daily = monthly / 30
+    elif re.search(r"\b(month|monthly)\b", low):
+        monthly, daily = value, value / 30
+        annual = monthly * 12
+    elif re.search(r"\b(day|daily)\b", low):
+        daily, monthly = value, value * 30
+        annual = monthly * 12
+    else:
+        return None
+
+    annual_s, monthly_s, daily_s = map(
+        _money_amount, (annual, monthly, daily))
+    hook = f"₹{annual_s} a year is what daily chai can cost."
+    beats = [
+        hook,
+        f"That is ₹{monthly_s} a month.",
+        f"The base cost is about ₹{daily_s} a day.",
+        (f"₹{daily_s} a day becomes ₹{monthly_s} a month, then "
+         f"₹{annual_s} a year."),
+        "Brew tea at home and move the difference to savings.",
+        f"Save this chai tip and keep ₹{annual_s} a year.",
+    ]
+    extras = [
+        "Track the expense for one week before changing the habit.",
+        "Automate the same amount into a separate savings account.",
+        "Small repeated costs matter because they recur every day.",
+        "Review the total at the end of each month.",
+    ]
+    count = max(3, min(10, int(scenes)))
+    if count == 3:
+        beats = [beats[0], beats[3], beats[-1]]
+    elif count == 4:
+        beats = [beats[0], beats[2], beats[3], beats[-1]]
+    elif count == 5:
+        beats = [beats[0], beats[1], beats[2], beats[3], beats[-1]]
+    elif count > 6:
+        beats = beats[:-1] + extras[:count - 6] + [beats[-1]]
+    beats = beats[:count]
+    prompts = [
+        "steaming Indian chai cup on a wooden table, warm natural light",
+        "Indian rupee notes beside a monthly budget notebook",
+        "single chai cup beside Indian rupee coins, close-up",
+        "calculator and calendar beside Indian rupee notes",
+        "homemade tea brewing in a clean Indian kitchen",
+        "hand moving Indian rupee notes into a glass savings jar",
+    ]
+    while len(prompts) < count:
+        prompts.insert(-1, "simple household budget notebook and calculator")
+    return {
+        "title": f"The ₹{annual_s} Daily Chai Mistake",
+        "hook": hook,
+        "scenes": [{
+            "narration": beat,
+            "image_prompt": (f"vertical 9:16 photo of {prompts[i]}, safe for "
+                             "work, modest, no text, no logos"),
+            "on_screen": " ".join(beat.upper().split()[:6]),
+        } for i, beat in enumerate(beats)],
+        "caption": (f"Daily chai can add up to ₹{annual_s} a year. "
+                    "Save this reel and track your total."),
+        "hashtags": _hashtags("money", topic, niche, "en"),
+        "provider": "template",
+        "similarity": 0.0,
+    }
+
+
 def _template(topic: str, niche: str, scenes: int,
               language: str = "English", angle: dict | str | None = None,
               avoid: list[str] | None = None,
               rng: random.Random | None = None) -> dict:
+    money = _money_template(topic, niche, scenes, language)
+    if money is not None:
+        return money
     key = language_key(language)
     pools = _POOLS.get(key) or _POOLS["en"]
     rng = rng or random.SystemRandom()
@@ -890,6 +1272,12 @@ def _normalize(data: dict, topic: str, niche: str, scenes: int,
         raise ValueError("too few usable scenes")
     if not hook:
         hook = out_scenes[0]["narration"].split(".")[0][:120]
+    # Deterministic repair: scene 1 must open with the exact hook line. Models
+    # sometimes write a better scene 1 than the hook field; copy the hook in
+    # rather than letting the video open on a line the hook never promised.
+    first = out_scenes[0]["narration"]
+    if hook and not first.lower().startswith(hook.lower()[:48]):
+        out_scenes[0]["narration"] = f"{hook} {first}"[:600]
     tags = data.get("hashtags")
     if isinstance(tags, str):
         tags = re.split(r"[,\s]+", tags)
@@ -921,15 +1309,122 @@ def _angle_fields(got: dict, angle: dict, candidate: dict,
                                or angle.get("emotion") or "")[:32]
     got["angle_audience"] = str(candidate.get("audience")
                                 or angle.get("audience") or "")[:64]
+    got["hook_formula"] = str(candidate.get("formula") or "")[:64]
 
 
-async def write_script(topic: str = "", niche: str = "",
-                       language: str = "English", scenes: int = 6,
-                       seconds: int = 35,
-                       seeds: list[str] | None = None,
-                       feedback: str = "", settings=None,
-                       angle: dict | str | None = None,
-                       avoid: list[str] | None = None) -> dict:
+def _clean_rubric(raw: dict | None) -> dict:
+    out: dict[str, float] = {}
+    for key in ("hook", "curiosity", "pacing", "specificity", "payoff",
+                "accuracy"):
+        try:
+            value = float((raw or {}).get(key, 0))
+        except (TypeError, ValueError):
+            value = 0.0
+        out[key] = round(max(0.0, min(10.0, value)), 1)
+    return out
+
+
+async def _grade_with_doctor(script: dict, topic: str, language: str,
+                             scenes: int, seconds: int, settings, *,
+                             allow_rewrite: bool) -> tuple[dict, str, str]:
+    issues = lint_script(script, seconds, scenes, language, topic=topic)
+    prompt = _doctor_prompt(script, topic, language, scenes, seconds, issues,
+                            allow_rewrite=allow_rewrite)
+    text, provider, err = await _run_chain(
+        prompt, settings,
+        temperature=_float_setting(
+            settings, "FACELESS_SCRIPT_DOCTOR_TEMPERATURE", 0.2),
+        max_tokens=3200 if allow_rewrite else 900, json_mode=True)
+    if not text:
+        return {}, provider, err
+    try:
+        data = _parse(text)
+    except Exception as exc:
+        return {}, provider, f"{provider}: bad doctor JSON: {str(exc)[:160]}"
+    required = {"hook", "curiosity", "pacing", "specificity", "payoff",
+                "accuracy"}
+    raw_rubric = data.get("rubric") if isinstance(data, dict) else None
+    if not isinstance(raw_rubric, dict) or not required.issubset(raw_rubric):
+        return {}, provider, f"{provider}: doctor rubric missing"
+    data["rubric"] = _clean_rubric(raw_rubric)
+    return data, provider, ""
+
+
+async def _review_script(script: dict, topic: str, language: str, scenes: int,
+                         seconds: int, settings) -> dict:
+    """Grade one draft and accept only a valid, non-worse rewrite."""
+    baseline = deterministic_rubric(
+        script, seconds, scenes, language, topic=topic)
+    script.update(baseline)
+    script["doctor_provider"] = ""
+    script["doctor_issues"] = []
+    script["rewritten"] = False
+    if not bool(getattr(settings, "FACELESS_SCRIPT_DOCTOR_ENABLED", False)):
+        return script
+
+    review, provider, err = await _grade_with_doctor(
+        script, topic, language, scenes, seconds, settings,
+        allow_rewrite=True)
+    script["doctor_provider"] = provider
+    if err:
+        script["doctor_error"] = err[:300]
+        return script
+    original_rubric = review["rubric"]
+    original_score = rubric_score(original_rubric)
+    script["rubric"] = original_rubric
+    script["quality_score"] = original_score
+    script["doctor_issues"] = [str(x)[:240] for x in (
+        review.get("issues") or []) if str(x).strip()][:10]
+
+    rewrite = review.get("rewritten_script")
+    if not isinstance(rewrite, dict):
+        return script
+    try:
+        candidate = _normalize(rewrite, topic, "", scenes, seconds)
+    except Exception as exc:
+        script["rewrite_rejected"] = f"invalid JSON structure: {str(exc)[:160]}"
+        return script
+    for key in ("provider", "ideation_provider", "angle_id", "angle_pillar",
+                "angle", "angle_text", "angle_archetype", "angle_emotion",
+                "angle_audience", "hook_formula", "similarity", "attempts"):
+        if key in script:
+            candidate[key] = script[key]
+    rewrite_baseline = deterministic_rubric(
+        candidate, seconds, scenes, language, topic=topic)
+    candidate.update(rewrite_baseline)
+    if candidate["lint_issues"]:
+        script["rewrite_rejected"] = "; ".join(
+            candidate["lint_issues"][:4])[:400]
+        return script
+
+    regrade, regrade_provider, regrade_err = await _grade_with_doctor(
+        candidate, topic, language, scenes, seconds, settings,
+        allow_rewrite=False)
+    if not regrade or regrade_err:
+        script["rewrite_rejected"] = (
+            "rewrite could not be independently re-graded: "
+            f"{regrade_err or 'rubric missing'}")[:400]
+        return script
+    candidate["rubric"] = regrade["rubric"]
+    candidate["quality_score"] = rubric_score(regrade["rubric"])
+    candidate["doctor_provider"] = regrade_provider or provider
+    if float(candidate["quality_score"]) < float(original_score):
+        script["rewrite_rejected"] = (
+            f"score decreased {original_score:.1f} -> "
+            f"{float(candidate['quality_score']):.1f}")
+        return script
+    candidate["rewritten"] = True
+    candidate["doctor_issues"] = script["doctor_issues"]
+    return candidate
+
+
+async def _write_one(topic: str = "", niche: str = "",
+                     language: str = "English", scenes: int = 6,
+                     seconds: int = 35,
+                     seeds: list[str] | None = None,
+                     feedback: str = "", settings=None,
+                     angle: dict | str | None = None,
+                     avoid: list[str] | None = None) -> dict:
     s = settings or get_settings()
     scenes = max(3, min(10, int(scenes or s.FACELESS_SCENES)))
     seconds = max(15, min(90, int(seconds or s.FACELESS_TARGET_SECONDS)))
@@ -965,11 +1460,13 @@ async def write_script(topic: str = "", niche: str = "",
         s, "FACELESS_DEDUPE_RETRIES", 2))))
     best: dict | None = None
     best_sim = 2.0
+    best_rank: tuple[int, float] = (99, 2.0)
     attempts = 0
+    attempt_feedback = feedback
     for _ in range(1 + retries):
         prompt = _script_prompt(
             topic, niche or s.FACELESS_DEFAULT_NICHE, language, scenes,
-            seconds, seeds, feedback, angle_text, candidate, avoid_list)
+            seconds, seeds, attempt_feedback, angle_text, candidate, avoid_list)
         text, provider, err = await _run_chain(
             prompt, s,
             temperature=_float_setting(s, "FACELESS_SCRIPT_TEMPERATURE", 0.75),
@@ -992,15 +1489,31 @@ async def write_script(topic: str = "", niche: str = "",
             sim = 1.0
         got["similarity"] = round(sim, 3)
         got["attempts"] = attempts
-        if sim < best_sim:
-            best, best_sim = got, sim
-        if sim <= threshold:
-            best = got
+        issues = lint_script(got, seconds, scenes, language, topic=topic)
+        got["hook_score"] = hook_score(got.get("hook") or "", language)["score"]
+        got["lint_issues"] = issues
+        rank = (len(issues), sim)
+        if rank < best_rank:
+            best, best_rank, best_sim = got, rank, sim
+        if sim <= threshold and not issues:
+            best, best_rank, best_sim = got, rank, sim
             break
+        if issues:
+            # Feed the concrete lint failures into the next attempt's brief.
+            attempt_feedback = (
+                (feedback.strip() + "\n") if feedback.strip() else "")
+            attempt_feedback += (
+                "Fix these script issues and return the whole JSON again:\n- "
+                + "\n- ".join(issues[:8]))
 
-    if best is not None and best_sim <= threshold:
+    # Never return a numerically or structurally invalid LLM draft merely
+    # because it is novel. Before this guard, the least-similar bad draft
+    # could win after the retry budget was exhausted.
+    if (best is not None and best_sim <= threshold
+            and not (best.get("lint_issues") or [])):
         best["ideation_provider"] = ideation_provider
-        best["fallback_reason"] = last_err if last_err else ""
+        best["fallback_reason"] = last_err if last_err else "; ".join(
+            best.get("lint_issues") or [])[:300]
         return best
 
     # Step C: randomized local template.  Compare it with the least-similar
@@ -1013,7 +1526,8 @@ async def write_script(topic: str = "", niche: str = "",
     template["attempts"] = attempts
     template["similarity"] = round(float(template.get("similarity") or 0), 3)
     _angle_fields(template, angle_dict, candidate, angle_text)
-    if best is not None and best_sim <= float(template["similarity"]):
+    if (best is not None and not (best.get("lint_issues") or [])
+            and best_sim <= float(template["similarity"])):
         best["ideation_provider"] = ideation_provider
         best["fallback_reason"] = last_err or (
             f"similarity {best_sim:.2f}")
@@ -1022,5 +1536,116 @@ async def write_script(topic: str = "", niche: str = "",
     return template
 
 
+def _candidate_summary(script: dict, rank: int, selected: bool = False) -> dict:
+    return {
+        "rank": rank,
+        "selected": bool(selected),
+        "title": str(script.get("title") or "")[:120],
+        "hook": str(script.get("hook") or "")[:200],
+        "quality_score": round(float(script.get("quality_score") or 0), 1),
+        "hook_score": int(script.get("hook_score") or 0),
+        "rubric": dict(script.get("rubric") or {}),
+        "lint_issues": list(script.get("lint_issues") or [])[:10],
+        "similarity": round(float(script.get("similarity") or 0), 3),
+        "provider": str(script.get("provider") or "")[:32],
+        "doctor_provider": str(script.get("doctor_provider") or "")[:32],
+        "hook_formula": str(script.get("hook_formula") or "")[:64],
+        "archetype": str(script.get("angle_archetype") or "")[:32],
+        "rewritten": bool(script.get("rewritten")),
+        "attempts": int(script.get("attempts") or 0),
+    }
+
+
+def _winner_key(script: dict) -> tuple:
+    issues = script.get("lint_issues") or []
+    return (
+        not bool(issues),
+        float(script.get("quality_score") or 0),
+        int(script.get("hook_score") or 0),
+        -float(script.get("similarity") or 0),
+        -int(script.get("attempts") or 0),
+    )
+
+
+async def write_script(topic: str = "", niche: str = "",
+                       language: str = "English", scenes: int = 6,
+                       seconds: int = 35,
+                       seeds: list[str] | None = None,
+                       feedback: str = "", settings=None,
+                       angle: dict | str | None = None,
+                       avoid: list[str] | None = None) -> dict:
+    """Generate complete scripts, review them, and return the winner.
+
+    Production defaults to two complete candidates. Lightweight callers that
+    provide a minimal settings stub keep the legacy single-candidate behavior
+    unless they explicitly define ``FACELESS_SCRIPT_CANDIDATES``.
+    """
+    s = settings or get_settings()
+    count = max(1, min(4, int(getattr(
+        s, "FACELESS_SCRIPT_CANDIDATES", 1))))
+    prompt_version = str(getattr(
+        s, "FACELESS_PROMPT_VERSION", "script-doctor-v1"))[:64]
+    candidates: list[dict] = []
+    candidate_avoid = list(avoid or [])
+    for index in range(count):
+        extra_feedback = feedback
+        if index:
+            extra_feedback = ((feedback.strip() + "\n") if feedback.strip()
+                              else "")
+            extra_feedback += (
+                "Create a genuinely different execution from the prior "
+                "candidates: use another hook formula, framing, first visual "
+                "and story structure while preserving the factual topic.")
+        draft = await _write_one(
+            topic=topic, niche=niche, language=language, scenes=scenes,
+            seconds=seconds, seeds=seeds, feedback=extra_feedback,
+            settings=s, angle=angle, avoid=candidate_avoid)
+        reviewed = await _review_script(
+            draft, topic or niche, language, scenes, seconds, s)
+        reviewed["prompt_version"] = prompt_version
+        reviewed["candidate_number"] = index + 1
+        candidates.append(reviewed)
+        candidate_avoid.extend([
+            str(reviewed.get("title") or ""),
+            str(reviewed.get("hook") or ""),
+        ])
+
+    ranked = sorted(candidates, key=_winner_key, reverse=True)
+    winner = ranked[0]
+    summaries = []
+    for rank, candidate in enumerate(ranked, 1):
+        summaries.append(_candidate_summary(
+            candidate, rank, selected=candidate is winner))
+    winner["candidate_rank"] = 1
+    winner["candidate_count"] = len(candidates)
+    winner["candidate_scores"] = summaries
+    return winner
+
+
+async def agent_chat(prompt: str, settings=None, *, system: str = "",
+                     max_tokens: int = 300, temperature: float = 0.4
+                     ) -> tuple[str, str, str]:
+    """One-shot text chat through SCRIPT_PROVIDERS (NVIDIA/Nova/Groq/...).
+
+    Used by the Telegram assistant and other agent commands that need a plain
+    reply rather than the JSON script schema.
+    """
+    s = settings or get_settings()
+    full = (f"{system.strip()}\n\n{prompt.strip()}" if system.strip()
+            else (prompt or "").strip())
+    err = ""
+    for name in _providers(s):
+        try:
+            text = await _call_provider(
+                name, full, s, temperature=temperature,
+                max_tokens=max_tokens, json_mode=False)
+            if text and text.strip():
+                return text.strip(), name, ""
+            err = f"{name}: empty response"
+        except Exception as exc:
+            err = f"{name}: {str(exc)[:220]}"
+    return "", "", err
+
+
 # Keep these helpers importable for tests and other modules.
-__all__ = ["write_script", "pick_angle"]
+__all__ = ["write_script", "pick_angle", "agent_chat"]

@@ -71,6 +71,8 @@ async def list_reels(limit: int = Query(default=20, ge=1, le=100),
                         "angle_id": payload.get("angle_id", ""),
                         "platform": r.platform, "progress": res.get("progress", 0),
                         "stage": res.get("stage", ""), "clip_id": res.get("clip_id", ""),
+                        "quality_score": float(
+                            (res.get("script") or {}).get("quality_score") or 0),
                         "video_url": res.get("video_url", ""),
                         "error": r.error or ""})
         return ok({"count": len(out), "items": out})

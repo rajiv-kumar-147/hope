@@ -151,6 +151,11 @@ class Settings(BaseSettings):
     # LLM call and the similarity gate rejects recycled hooks.
     FACELESS_IDEATION_ENABLED: bool = True
     FACELESS_IDEATION_CANDIDATES: int = 8
+    FACELESS_SCRIPT_CANDIDATES: int = 2
+    FACELESS_SCRIPT_DOCTOR_ENABLED: bool = True
+    FACELESS_SCRIPT_DOCTOR_TEMPERATURE: float = 0.2
+    FACELESS_PROMPT_VERSION: str = "script-doctor-v1"
+    FACELESS_LEARNING_MIN_RESULTS: int = 8
     FACELESS_RECENT_MEMORY: int = 30
     FACELESS_ANGLE_COOLDOWN_DAYS: int = 30
     FACELESS_REJECTED_ANGLE_DAYS: int = 45
@@ -166,8 +171,12 @@ class Settings(BaseSettings):
     FACELESS_FPS: int = 30
     FACELESS_CAPTION_FONT: str = "DejaVu Sans"
     FACELESS_HINDI_CAPTION_FONT: str = "Nirmala UI"
-    SCRIPT_PROVIDERS: str = "groq,cohere,gemini"
-    IMAGE_PROVIDERS: str = "stability,leonardo,piapi,pollinations,unsplash,pexels"
+    SCRIPT_PROVIDERS: str = "nova,nvidia,groq,cohere,gemini,mistral,upstage"
+    # Only stock + colour card are safe out of the box: stability image
+    # endpoints are retired (410), leonardo keys are out of tokens, piapi
+    # returns 500 and replicate has no credit. pollinations is opt-in only
+    # (it ignores SFW prompts and watermarks).
+    IMAGE_PROVIDERS: str = "unsplash,pexels"
     # Text-to-video: best paid model first, free stock/ffmpeg last.
     VIDEO_PROVIDERS: str = "kling,piapi,replicate,pexels,slideshow"
     VIDEO_TIMEOUT_SECONDS: int = 600
@@ -178,17 +187,33 @@ class Settings(BaseSettings):
     PIAPI_KLING_VERSION: str = "2.6"
     REPLICATE_VIDEO_MODEL: str = "minimax/video-01"
     REPLICATE_VIDEO_FALLBACKS: str = ""
-    TTS_PROVIDERS: str = "elevenlabs,sarvam"
+    TTS_PROVIDERS: str = "elevenlabs,sarvam,deepgram"
     MUSIC_ENABLED: bool = False
     MUSIC_VOLUME: float = 0.10
 
-    # Script LLMs (all optional; first configured provider wins)
+    # Script + agent LLMs (all optional; first configured provider wins)
+    NVIDIA_API_KEY: str = ""
+    NOVA_API_KEY: str = ""
     COHERE_API_KEY: str = ""
     CEREBRAS_API_KEY: str = ""
+    # NVIDIA NIM (OpenAI-compatible). Only nano-omni answered a full script
+    # prompt on the free NIM keys; qwen is fast on short chats but stalls on
+    # long prompts; super-vl needs a bigger reasoning budget. The adapter
+    # triples max_tokens and falls through the chain.
+    NVIDIA_SCRIPT_MODEL: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    NVIDIA_SCRIPT_MODEL_FALLBACKS: str = (
+        "qwen/qwen4-35b-a3b,nvidia/nemotron-3.5-super-vl-120b-a12b")
+    # Amazon Nova (api.nova.amazon.com). No response_format support; JSON is
+    # requested in the prompt and cleaned. lite is fast/default, pro falls back.
+    NOVA_SCRIPT_MODEL: str = "nova-2-lite-v1"
+    NOVA_SCRIPT_MODEL_FALLBACKS: str = "nova-pro-v1,nova-micro-v1"
     GROQ_SCRIPT_MODEL: str = "openai/gpt-oss-120b"
     GEMINI_SCRIPT_MODEL: str = "gemini-2.0-flash"
     COHERE_SCRIPT_MODEL: str = "command-r-plus-08-2024"
     CEREBRAS_SCRIPT_MODEL: str = "gpt-oss-120b"
+    MISTRAL_API_KEY: str = ""
+    MISTRAL_SCRIPT_MODEL: str = "mistral-small-latest"
+    UPSTAGE_SCRIPT_MODEL: str = "solar-mini4"
 
     # Images
     STABILITY_API_KEY: str = ""
@@ -216,6 +241,10 @@ class Settings(BaseSettings):
     ELEVENLABS_MODEL: str = "eleven_multilingual_v2"
     ELEVENLABS_MODEL_FALLBACKS: str = "eleven_turbo_v2_5,eleven_flash_v2_5"
     SARVAM_API_KEY: str = ""
+    # Deepgram Aura TTS (16 valid pool keys; fast, clean English voice).
+    DEEPGRAM_API_KEY: str = ""
+    DEEPGRAM_TTS_MODEL: str = "aura-asteria-en"
+    DEEPGRAM_TTS_MODEL_FALLBACKS: str = "aura-luna-en,aura-orion-en"
     # bulbul:v3 is the current model; v2 is deprecated but kept as a
     # fallback. Speakers differ per model, so the chain below includes
     # both v3 and v2 voices and each is tried against each model.
@@ -263,6 +292,11 @@ class Settings(BaseSettings):
     CREDENTIALS_BALANCE_COLUMN: str = "Balance"
     CREDENTIALS_CACHE_SECONDS: int = 600
     CREDENTIALS_COOLDOWN_SECONDS: int = 300
+    # Reel generation bypasses the cache once before its first provider call.
+    # The pool performs a cheap DB fingerprint query and reloads rows only
+    # when membership changed, so newly-added premium keys are not skipped.
+    CREDENTIALS_REFRESH_BEFORE_GENERATION: bool = True
+    CREDENTIALS_REFRESH_TIMEOUT_SECONDS: int = 15
     # When every key fails, pull the pool once more (rate-limited) in case
     # fresh keys were added. Set seconds to 0 to allow unlimited retries.
     CREDENTIALS_REFRESH_ON_EXHAUSTION: bool = True
@@ -277,13 +311,17 @@ class Settings(BaseSettings):
     # leaked user token. Empty string keeps the legacy "load everything"
     # behavior.
     CREDENTIALS_PROVIDER_ALLOWLIST: str = (
-        "gemini,groq,cohere,cerebras,stability,leonardo,piapi,unsplash,"
-        "replicate,elevenlabs,sarvam,assemblyai,voyage,upstage,weatherapi,"
-        "pexels,tmdb,kling,openrouter")
+        "nvidia,nova,gemini,groq,cohere,cerebras,stability,leonardo,piapi,"
+        "unsplash,replicate,elevenlabs,sarvam,deepgram,assemblyai,voyage,"
+        "upstage,mistral,weatherapi,pexels,tmdb,kling,openrouter")
     # Periodic, read-only validation of the keys Hope actually uses. State is
     # local (never written back to the scanner DB). Invalid 401/403 keys are
     # quarantined in-process; 429/5xx failures get a short cooldown.
     CREDENTIALS_VALIDATION_ENABLED: bool = True
+    # Provider validation may make tiny inference calls (NVIDIA/Nova). Keep
+    # automatic probing off; real generation already proves whether a key
+    # works and rotates failures. Validation remains available on demand.
+    CREDENTIALS_VALIDATION_SCHEDULE_ENABLED: bool = False
     CREDENTIALS_VALIDATION_INTERVAL_MINUTES: int = 10
     CREDENTIALS_VALIDATION_BATCH_SIZE: int = 200
     CREDENTIALS_VALIDATION_CONCURRENCY: int = 6

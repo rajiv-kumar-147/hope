@@ -102,6 +102,39 @@ curl -s http://hope.152.67.7.116.sslip.io/api/ops/status
 curl -s http://hope.152.67.7.116.sslip.io/api/ops/retention/preview
 ```
 
+## Private credential-database link
+
+When Hope and `unsecuredapikeys-db` run on this Dokku VPS, do not use the
+Windows SSH-tunnel URL (`127.0.0.1:5433`) inside Hope. Inside Hope's container,
+`127.0.0.1` means the Hope container itself.
+
+Link the database over Dokku's private per-service Docker network. This sets
+`CREDENTIALS_DATABASE_URL` while leaving Hope's application `DATABASE_URL`
+unchanged:
+
+```bash
+sudo dokku postgres:start unsecuredapikeys-db
+sudo dokku config:unset --no-restart hope CREDENTIALS_DATABASE_URL
+sudo dokku postgres:link unsecuredapikeys-db hope \
+  --env-var CREDENTIALS_DATABASE_URL \
+  --database unsecuredapikeys_db
+```
+
+The link command restarts Hope and injects a private hostname such as
+`dokku-postgres-unsecuredapikeys-db:5432`. Do not run `postgres:expose`; Hope
+does not need a public PostgreSQL port. The repository helper performs the
+same setup but refuses to overwrite an existing URL:
+
+```bash
+sudo sh scripts/link-credential-db.sh
+```
+
+The Windows tunnel remains optional for local development only:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/db-tunnel.ps1
+```
+
 `dokku cleanup` plus `docker builder prune -f` is safe and was run on
 2026-12-06. The remaining ~2.35 GB of unused images can be reclaimed later
 with `docker image prune -a` if disk ever gets tight; Docker will re-pull

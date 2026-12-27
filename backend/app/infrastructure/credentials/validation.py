@@ -427,6 +427,42 @@ async def probe_openrouter(client: httpx.AsyncClient,
         client, "https://openrouter.ai/api/v1/auth/key", key)
 
 
+async def probe_nvidia(client: httpx.AsyncClient, key: str) -> ProbeResult:
+    # NVIDIA's /v1/models listing is public, so an unauthenticated 200 proves
+    # nothing. A cheap chat completion is the real auth + inference proof.
+    response = await _post(
+        client, "https://integrate.api.nvidia.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json_body={"model": "qwen/qwen4-35b-a3b",
+                   "messages": [{"role": "user", "content": "Reply OK"}],
+                   "max_tokens": 16, "temperature": 0})
+    return _classify(response, _json_payload(response))
+
+
+async def probe_nova(client: httpx.AsyncClient, key: str) -> ProbeResult:
+    # Amazon Nova /v1/models is authenticated, but a chat completion proves
+    # the key can actually generate text for scripts and agents.
+    response = await _post(
+        client, "https://api.nova.amazon.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json_body={"model": "nova-2-lite-v1",
+                   "messages": [{"role": "user", "content": "Reply OK"}],
+                   "max_tokens": 8, "temperature": 0})
+    return _classify(response, _json_payload(response))
+
+
+async def probe_deepgram(client: httpx.AsyncClient,
+                         key: str) -> ProbeResult:
+    return await _simple_get(
+        client, "https://api.deepgram.com/v1/models", key,
+        header="Authorization", prefix="Token ")
+
+
+async def probe_mistral(client: httpx.AsyncClient, key: str) -> ProbeResult:
+    return await _simple_get(
+        client, "https://api.mistral.ai/v1/models", key)
+
+
 def _kling_token(key: str) -> str:
     """Build the HS256 JWT Kling expects from an ``AK:SK`` pair."""
     access_key, separator, secret_key = str(key or "").partition(":")
@@ -480,7 +516,11 @@ PROBES: dict[str, Callable[[httpx.AsyncClient, str],
     "tmdb": probe_tmdb,
     "weatherapi": probe_weatherapi,
     "openrouter": probe_openrouter,
+    "nvidia": probe_nvidia,
+    "nova": probe_nova,
     "kling": probe_kling,
+    "deepgram": probe_deepgram,
+    "mistral": probe_mistral,
 }
 
 

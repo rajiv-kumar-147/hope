@@ -245,3 +245,45 @@ def test_call_refreshes_pool_on_exhaustion(tmp_path):
         await pool.close()
 
     asyncio.run(run())
+
+
+def test_generation_refresh_bypasses_cache_and_finds_new_key(
+        tmp_path, monkeypatch):
+    """A reel-time check sees fresh keys without provider API probes."""
+    db = tmp_path / "generation-refresh.db"
+    _make_db(db, [("groq", "sk-old", 1, "active", None, "one")])
+
+    async def run():
+        pool = CredentialPool(
+            database_url=f"sqlite+aiosqlite:///{db.as_posix()}",
+            table="api_credentials", cache_seconds=3600)
+        await pool.start()
+
+        reads = {"n": 0}
+        original = pool._read_sync
+
+        def counting(conn):
+            reads["n"] += 1
+            return original(conn)
+
+        monkeypatch.setattr(pool, "_read_sync", counting)
+
+        # The immediate check bypasses the one-hour cache, but unchanged
+        # membership only runs the cheap fingerprint query.
+        await pool.refresh(bypass_cache=True)
+        assert reads["n"] == 0
+
+        con = sqlite3.connect(db)
+        con.execute(
+            "INSERT INTO api_credentials VALUES "
+            "('groq', 'sk-premium', 99, 'active', NULL, 'premium')")
+        con.commit()
+        con.close()
+
+        await pool.refresh(bypass_cache=True)
+        assert reads["n"] == 1
+        assert await pool.key_for("groq") == "sk-premium"
+        assert set(await pool.keys_for("groq")) == {"sk-old", "sk-premium"}
+        await pool.close()
+
+    asyncio.run(run())
