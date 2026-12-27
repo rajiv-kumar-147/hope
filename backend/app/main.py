@@ -22,6 +22,7 @@ from app.infrastructure.credentials.runtime import (
     start_credentials, stop_credentials)
 
 FRONTEND_INDEX = PROJECT_ROOT / "frontend" / "index.html"
+FRONTEND_ASSETS = PROJECT_ROOT / "frontend" / "assets"
 
 
 @asynccontextmanager
@@ -136,6 +137,10 @@ def create_app() -> FastAPI:
         app.mount("/media", StaticFiles(directory=str(local)), name="media")
     except Exception:
         pass
+
+    if FRONTEND_ASSETS.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(FRONTEND_ASSETS)),
+                  name="frontend-assets")
 
     @app.get("/", tags=["ops"], include_in_schema=False)
     async def dashboard():
