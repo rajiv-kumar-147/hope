@@ -14,6 +14,7 @@ do not auto-update. Review upstream changes before replacing them.
 | `improve-codebase-architecture` | `mattpocock/skills` | `688f28b1fffc493a91d0d92f4a41ec1a8a853194` | MIT | Explicit whole-codebase architecture survey |
 | `domain-modeling` | `mattpocock/skills` | `688f28b1fffc493a91d0d92f4a41ec1a8a853194` | MIT | Architecture-review dependency for glossary and ADR decisions |
 | `grilling` | `mattpocock/skills` | `688f28b1fffc493a91d0d92f4a41ec1a8a853194` | MIT | Architecture-review dependency for decision-tree interviews |
+| `handoff` | `mattpocock/skills` | `688f28b1fffc493a91d0d92f4a41ec1a8a853194` | MIT | Compact cross-session state for lower-token phased work |
 
 `web-design-guidelines` bundles Vercel's Web Interface Guidelines snapshot
 from commit `434b7f91364665f2f733b310ec54809bf8f37937`.
