@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from app.core.config import get_settings
-from app.infrastructure.db_models import ReelIdea, WorkflowJob
+from app.infrastructure.db_models import (ReelEvaluation, ReelIdea,
+                                          WorkflowJob)
 
 
 class ReelIdeaUseCase:
@@ -103,6 +104,31 @@ class ReelIdeaUseCase:
         row.provider = (f"{ideation}>{provider}" if ideation and ideation != provider
                         else provider)[:64]
         row.status = status[:32]
+        row.updated_at = datetime.utcnow()
+        await db.commit()
+        await db.refresh(row)
+        return row
+
+    async def record_evaluation(self, db, job: WorkflowJob, script: dict,
+                                *, clip_id: str = "") -> ReelEvaluation:
+        """Persist the score belonging to the exact script being rendered."""
+        row = (await db.execute(
+            select(ReelEvaluation).where(ReelEvaluation.job_id == job.id)
+        )).scalars().first()
+        if row is None:
+            row = ReelEvaluation(user_id=str(job.user_id), job_id=job.id)
+            db.add(row)
+        row.clip_id = str(clip_id or row.clip_id or "")[:32]
+        row.quality_score = float(script.get("quality_score") or 0)
+        row.hook_score = float(script.get("hook_score") or 0)
+        row.rubric_json = dict(script.get("rubric") or {})
+        row.candidates_json = list(script.get("candidate_scores") or [])[:4]
+        row.hook_formula = str(script.get("hook_formula") or "")[:64]
+        row.archetype = str(script.get("angle_archetype") or "")[:32]
+        row.provider = str(script.get("provider") or "")[:64]
+        row.prompt_version = str(script.get("prompt_version") or "")[:64]
+        row.candidate_rank = int(script.get("candidate_rank") or 1)
+        row.rewritten = bool(script.get("rewritten"))
         row.updated_at = datetime.utcnow()
         await db.commit()
         await db.refresh(row)

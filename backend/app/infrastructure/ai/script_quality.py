@@ -517,6 +517,9 @@ def lint_script(script: dict, seconds: int, scenes: int,
     sc = [s for s in (script.get("scenes") or []) if isinstance(s, dict)]
     if not sc:
         return ["scenes missing"]
+    if len(sc) != int(scenes):
+        issues.append(
+            f"script has {len(sc)} scenes; return exactly {int(scenes)} scenes")
     hook = str(script.get("hook") or "").strip()
     hs = hook_score(hook, language)
     if hs["score"] < HOOK_MIN_SCORE:
@@ -574,5 +577,75 @@ def lint_script(script: dict, seconds: int, scenes: int,
     return issues[:10]
 
 
-__all__ = ["HOOK_FORMULAS", "HOOK_MIN_SCORE", "formula_bank", "hook_score",
-           "lint_script"]
+RUBRIC_WEIGHTS = {
+    "hook": 0.30,
+    "curiosity": 0.15,
+    "pacing": 0.15,
+    "specificity": 0.15,
+    "payoff": 0.15,
+    "accuracy": 0.10,
+}
+
+
+def rubric_score(rubric: dict) -> float:
+    """Return the weighted 0-100 Script Doctor score."""
+    total = 0.0
+    for key, weight in RUBRIC_WEIGHTS.items():
+        try:
+            value = float((rubric or {}).get(key, 0))
+        except (TypeError, ValueError):
+            value = 0.0
+        total += max(0.0, min(10.0, value)) * weight * 10
+    return round(max(0.0, min(100.0, total)), 1)
+
+
+def deterministic_rubric(script: dict, seconds: int, scenes: int,
+                          language: str = "English", topic: str = "") -> dict:
+    """Network-free baseline used when the Script Doctor is unavailable.
+
+    This score is a quality ranking, not a prediction of views. Hard lint
+    failures are represented separately and cap the score.
+    """
+    sc = [s for s in (script.get("scenes") or []) if isinstance(s, dict)]
+    narrations = [str(s.get("narration") or "") for s in sc]
+    hook = str(script.get("hook") or "")
+    hs = hook_score(hook, language)
+    joined = " ".join(narrations)
+    issues = lint_script(script, seconds, scenes, language, topic=topic)
+    concrete = len(_concrete_markers(joined))
+    total_words = len(joined.split())
+    target = max(1, int(seconds * 2.2))
+    pacing_delta = abs(total_words - target) / target
+    pacing = max(2.0, 9.5 - pacing_delta * 8)
+    curiosity = min(10.0, 3.5 + _stake_hits(hook) * 1.5
+                    + min(3, concrete) * 0.8)
+    specificity = min(10.0, 3.0 + min(7, concrete))
+    last = narrations[-1].lower() if narrations else ""
+    has_cta = any(word in last for word in _CTA_WORDS)
+    hook_words = {w for w in re.findall(
+        r"[A-Za-z\u0900-\u097F]{4,}", hook.lower()) if w not in _STOP}
+    last_words = {w for w in re.findall(
+        r"[A-Za-z\u0900-\u097F]{4,}", last) if w not in _STOP}
+    payoff = 4.0 + (3.0 if has_cta else 0.0)
+    payoff += 2.0 if hook_words and hook_words & last_words else 0.0
+    math_or_claim = [i for i in issues if any(
+        marker in i for marker in ("arithmetic", "caption says", "topic's figure"))]
+    accuracy = 10.0 if not math_or_claim else max(1.0, 10.0 - 3 * len(math_or_claim))
+    rubric = {
+        "hook": round(float(hs["score"]) / 10, 1),
+        "curiosity": round(curiosity, 1),
+        "pacing": round(min(10.0, pacing), 1),
+        "specificity": round(specificity, 1),
+        "payoff": round(min(10.0, payoff), 1),
+        "accuracy": round(accuracy, 1),
+    }
+    score = rubric_score(rubric)
+    if issues:
+        score = min(score, max(20.0, 60.0 - len(issues) * 5))
+    return {"rubric": rubric, "quality_score": round(score, 1),
+            "hook_score": hs["score"], "lint_issues": issues}
+
+
+__all__ = ["HOOK_FORMULAS", "HOOK_MIN_SCORE", "RUBRIC_WEIGHTS",
+           "formula_bank", "hook_score", "lint_script", "rubric_score",
+           "deterministic_rubric"]

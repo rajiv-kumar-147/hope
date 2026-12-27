@@ -357,6 +357,75 @@ def test_script_chain_uses_nvidia_nova_and_lint_feedback(monkeypatch):
     assert "Fix these script issues" in prompts[1]
 
 
+def test_two_complete_candidates_are_reviewed_and_best_wins(monkeypatch):
+    settings = SimpleNamespace(
+        FACELESS_SCRIPT_CANDIDATES=2,
+        FACELESS_PROMPT_VERSION="test-v1")
+    drafts = [_good_script(), _good_script()]
+    drafts[0]["title"] = "Candidate one"
+    drafts[1]["title"] = "Candidate two"
+    calls = {"write": 0, "review": 0}
+
+    async def fake_write(**kwargs):
+        index = calls["write"]
+        calls["write"] += 1
+        return dict(drafts[index])
+
+    async def fake_review(script, *args, **kwargs):
+        calls["review"] += 1
+        script = dict(script)
+        score = 71.0 if script["title"] == "Candidate one" else 89.0
+        script.update({
+            "quality_score": score, "hook_score": 80,
+            "rubric": {"hook": 8, "curiosity": 8, "pacing": 8,
+                       "specificity": 8, "payoff": 8, "accuracy": 8},
+            "lint_issues": [], "similarity": 0.1, "attempts": 1,
+            "provider": "fake", "rewritten": False,
+        })
+        return script
+
+    monkeypatch.setattr(sw, "_write_one", fake_write)
+    monkeypatch.setattr(sw, "_review_script", fake_review)
+    got = asyncio.run(sw.write_script(
+        topic="saving", niche="money", language="English", scenes=4,
+        seconds=20, settings=settings))
+    assert calls == {"write": 2, "review": 2}
+    assert got["title"] == "Candidate two"
+    assert got["quality_score"] == 89.0
+    assert got["candidate_count"] == 2
+    assert [row["quality_score"] for row in got["candidate_scores"]] == [89.0, 71.0]
+    assert sum(bool(row["selected"]) for row in got["candidate_scores"]) == 1
+
+
+def test_script_doctor_rejects_lower_scoring_rewrite(monkeypatch):
+    settings = SimpleNamespace(
+        FACELESS_SCRIPT_DOCTOR_ENABLED=True,
+        FACELESS_SCRIPT_DOCTOR_TEMPERATURE=0.2)
+    original = _good_script()
+    rewrite = _good_script()
+    rewrite["title"] = "Lower scoring rewrite"
+    calls = {"n": 0}
+
+    async def fake_grade(*args, **kwargs):
+        calls["n"] += 1
+        if kwargs["allow_rewrite"]:
+            return ({"rubric": {"hook": 9, "curiosity": 9, "pacing": 9,
+                                 "specificity": 9, "payoff": 9, "accuracy": 9},
+                     "issues": [], "rewritten_script": rewrite}, "fake", "")
+        return ({"rubric": {"hook": 6, "curiosity": 6, "pacing": 6,
+                             "specificity": 6, "payoff": 6, "accuracy": 6}},
+                "fake", "")
+
+    monkeypatch.setattr(sw, "_grade_with_doctor", fake_grade)
+    got = asyncio.run(sw._review_script(
+        original, "saving money", "English", 4, 20, settings))
+    assert calls["n"] == 2
+    assert got["title"] == original["title"]
+    assert got["quality_score"] == 90.0
+    assert got["rewritten"] is False
+    assert "score decreased" in got["rewrite_rejected"]
+
+
 def test_invalid_llm_draft_never_wins_after_retry_budget(monkeypatch):
     settings = SimpleNamespace(
         FACELESS_DEFAULT_NICHE="money", FACELESS_SCENES=4,

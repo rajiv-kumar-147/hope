@@ -1,9 +1,9 @@
 """Structured short-form script writer with variety memory.
 
 Pipeline:
-  angle bank -> ideation (8 scored candidates) -> script (top angle)
-  -> similarity gate (regenerate if it repeats a recent reel)
-  -> randomized template (never the same canned script twice)
+  angle bank -> ideation -> two complete scripts -> deterministic lint
+  -> Script Doctor review/rewrite -> re-grade -> select the stronger script
+  -> randomized template fallback (never the same canned script twice)
 
 Providers (first configured wins, then fallback):
   groq -> gemini -> cohere -> cerebras -> deterministic template
@@ -25,8 +25,9 @@ import httpx
 from app.application.usecases.reel_angles import (language_key, max_similarity,
                                                   pick_angle)
 from app.core.config import get_settings
-from app.infrastructure.ai.script_quality import (formula_bank, hook_score,
-                                                  lint_script)
+from app.infrastructure.ai.script_quality import (deterministic_rubric,
+                                                   formula_bank, hook_score,
+                                                   lint_script, rubric_score)
 from app.infrastructure.credentials.runtime import with_credential
 
 _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -299,6 +300,46 @@ Reject rules (these fail review and get rewritten):
   topic figure that is ignored or contradicted.
 - medical cures, guaranteed income, fake claims, copyrighted characters,
   celebrities, logos, or movie stills.
+"""
+
+
+def _doctor_prompt(script: dict, topic: str, language: str, scenes: int,
+                   seconds: int, lint_issues: list[str], *,
+                   allow_rewrite: bool = True) -> str:
+    rewrite_rule = (
+        "Rewrite the complete script when any component can materially improve."
+        if allow_rewrite else
+        "Grade only. Set rewritten_script to null and do not rewrite anything.")
+    return f"""You are a strict short-form Script Doctor. Evaluate this draft for
+retention and factual safety. Scores are 0-10 and must be honest.
+
+Topic: {topic}
+Language: {language}
+Target: exactly {scenes} scenes, about {seconds} seconds
+Deterministic failures: {json.dumps(lint_issues, ensure_ascii=False)}
+Draft JSON: {json.dumps(script, ensure_ascii=False)}
+
+Weights: hook 30%, curiosity 15%, pacing 15%, specificity 15%, payoff 15%,
+accuracy 10%. Generic motivation, unsupported claims, inconsistent numbers,
+slow openings and filler must score low. Keep image_prompt in English.
+{rewrite_rule}
+
+Return STRICT JSON only:
+{{
+  "rubric": {{"hook": 0, "curiosity": 0, "pacing": 0,
+               "specificity": 0, "payoff": 0, "accuracy": 0}},
+  "issues": ["specific weakness"],
+  "rewritten_script": {{
+    "title": "...", "hook": "...", "scenes": [
+      {{"narration": "...", "image_prompt": "English prompt",
+        "on_screen": "..."}}
+    ], "caption": "...", "hashtags": ["..."]
+  }}
+}}
+
+If no rewrite is needed, rewritten_script must be null. A rewrite must preserve
+the topic, language, exact scene count and every verifiable number. Do not add
+facts that are not already supported by the draft.
 """
 
 
@@ -1268,15 +1309,122 @@ def _angle_fields(got: dict, angle: dict, candidate: dict,
                                or angle.get("emotion") or "")[:32]
     got["angle_audience"] = str(candidate.get("audience")
                                 or angle.get("audience") or "")[:64]
+    got["hook_formula"] = str(candidate.get("formula") or "")[:64]
 
 
-async def write_script(topic: str = "", niche: str = "",
-                       language: str = "English", scenes: int = 6,
-                       seconds: int = 35,
-                       seeds: list[str] | None = None,
-                       feedback: str = "", settings=None,
-                       angle: dict | str | None = None,
-                       avoid: list[str] | None = None) -> dict:
+def _clean_rubric(raw: dict | None) -> dict:
+    out: dict[str, float] = {}
+    for key in ("hook", "curiosity", "pacing", "specificity", "payoff",
+                "accuracy"):
+        try:
+            value = float((raw or {}).get(key, 0))
+        except (TypeError, ValueError):
+            value = 0.0
+        out[key] = round(max(0.0, min(10.0, value)), 1)
+    return out
+
+
+async def _grade_with_doctor(script: dict, topic: str, language: str,
+                             scenes: int, seconds: int, settings, *,
+                             allow_rewrite: bool) -> tuple[dict, str, str]:
+    issues = lint_script(script, seconds, scenes, language, topic=topic)
+    prompt = _doctor_prompt(script, topic, language, scenes, seconds, issues,
+                            allow_rewrite=allow_rewrite)
+    text, provider, err = await _run_chain(
+        prompt, settings,
+        temperature=_float_setting(
+            settings, "FACELESS_SCRIPT_DOCTOR_TEMPERATURE", 0.2),
+        max_tokens=3200 if allow_rewrite else 900, json_mode=True)
+    if not text:
+        return {}, provider, err
+    try:
+        data = _parse(text)
+    except Exception as exc:
+        return {}, provider, f"{provider}: bad doctor JSON: {str(exc)[:160]}"
+    required = {"hook", "curiosity", "pacing", "specificity", "payoff",
+                "accuracy"}
+    raw_rubric = data.get("rubric") if isinstance(data, dict) else None
+    if not isinstance(raw_rubric, dict) or not required.issubset(raw_rubric):
+        return {}, provider, f"{provider}: doctor rubric missing"
+    data["rubric"] = _clean_rubric(raw_rubric)
+    return data, provider, ""
+
+
+async def _review_script(script: dict, topic: str, language: str, scenes: int,
+                         seconds: int, settings) -> dict:
+    """Grade one draft and accept only a valid, non-worse rewrite."""
+    baseline = deterministic_rubric(
+        script, seconds, scenes, language, topic=topic)
+    script.update(baseline)
+    script["doctor_provider"] = ""
+    script["doctor_issues"] = []
+    script["rewritten"] = False
+    if not bool(getattr(settings, "FACELESS_SCRIPT_DOCTOR_ENABLED", False)):
+        return script
+
+    review, provider, err = await _grade_with_doctor(
+        script, topic, language, scenes, seconds, settings,
+        allow_rewrite=True)
+    script["doctor_provider"] = provider
+    if err:
+        script["doctor_error"] = err[:300]
+        return script
+    original_rubric = review["rubric"]
+    original_score = rubric_score(original_rubric)
+    script["rubric"] = original_rubric
+    script["quality_score"] = original_score
+    script["doctor_issues"] = [str(x)[:240] for x in (
+        review.get("issues") or []) if str(x).strip()][:10]
+
+    rewrite = review.get("rewritten_script")
+    if not isinstance(rewrite, dict):
+        return script
+    try:
+        candidate = _normalize(rewrite, topic, "", scenes, seconds)
+    except Exception as exc:
+        script["rewrite_rejected"] = f"invalid JSON structure: {str(exc)[:160]}"
+        return script
+    for key in ("provider", "ideation_provider", "angle_id", "angle_pillar",
+                "angle", "angle_text", "angle_archetype", "angle_emotion",
+                "angle_audience", "hook_formula", "similarity", "attempts"):
+        if key in script:
+            candidate[key] = script[key]
+    rewrite_baseline = deterministic_rubric(
+        candidate, seconds, scenes, language, topic=topic)
+    candidate.update(rewrite_baseline)
+    if candidate["lint_issues"]:
+        script["rewrite_rejected"] = "; ".join(
+            candidate["lint_issues"][:4])[:400]
+        return script
+
+    regrade, regrade_provider, regrade_err = await _grade_with_doctor(
+        candidate, topic, language, scenes, seconds, settings,
+        allow_rewrite=False)
+    if not regrade or regrade_err:
+        script["rewrite_rejected"] = (
+            "rewrite could not be independently re-graded: "
+            f"{regrade_err or 'rubric missing'}")[:400]
+        return script
+    candidate["rubric"] = regrade["rubric"]
+    candidate["quality_score"] = rubric_score(regrade["rubric"])
+    candidate["doctor_provider"] = regrade_provider or provider
+    if float(candidate["quality_score"]) < float(original_score):
+        script["rewrite_rejected"] = (
+            f"score decreased {original_score:.1f} -> "
+            f"{float(candidate['quality_score']):.1f}")
+        return script
+    candidate["rewritten"] = True
+    candidate["doctor_issues"] = script["doctor_issues"]
+    return candidate
+
+
+async def _write_one(topic: str = "", niche: str = "",
+                     language: str = "English", scenes: int = 6,
+                     seconds: int = 35,
+                     seeds: list[str] | None = None,
+                     feedback: str = "", settings=None,
+                     angle: dict | str | None = None,
+                     avoid: list[str] | None = None) -> dict:
     s = settings or get_settings()
     scenes = max(3, min(10, int(scenes or s.FACELESS_SCENES)))
     seconds = max(15, min(90, int(seconds or s.FACELESS_TARGET_SECONDS)))
@@ -1386,6 +1534,92 @@ async def write_script(topic: str = "", niche: str = "",
         return best
     template["fallback_reason"] = last_err or "local template"
     return template
+
+
+def _candidate_summary(script: dict, rank: int, selected: bool = False) -> dict:
+    return {
+        "rank": rank,
+        "selected": bool(selected),
+        "title": str(script.get("title") or "")[:120],
+        "hook": str(script.get("hook") or "")[:200],
+        "quality_score": round(float(script.get("quality_score") or 0), 1),
+        "hook_score": int(script.get("hook_score") or 0),
+        "rubric": dict(script.get("rubric") or {}),
+        "lint_issues": list(script.get("lint_issues") or [])[:10],
+        "similarity": round(float(script.get("similarity") or 0), 3),
+        "provider": str(script.get("provider") or "")[:32],
+        "doctor_provider": str(script.get("doctor_provider") or "")[:32],
+        "hook_formula": str(script.get("hook_formula") or "")[:64],
+        "archetype": str(script.get("angle_archetype") or "")[:32],
+        "rewritten": bool(script.get("rewritten")),
+        "attempts": int(script.get("attempts") or 0),
+    }
+
+
+def _winner_key(script: dict) -> tuple:
+    issues = script.get("lint_issues") or []
+    return (
+        not bool(issues),
+        float(script.get("quality_score") or 0),
+        int(script.get("hook_score") or 0),
+        -float(script.get("similarity") or 0),
+        -int(script.get("attempts") or 0),
+    )
+
+
+async def write_script(topic: str = "", niche: str = "",
+                       language: str = "English", scenes: int = 6,
+                       seconds: int = 35,
+                       seeds: list[str] | None = None,
+                       feedback: str = "", settings=None,
+                       angle: dict | str | None = None,
+                       avoid: list[str] | None = None) -> dict:
+    """Generate complete scripts, review them, and return the winner.
+
+    Production defaults to two complete candidates. Lightweight callers that
+    provide a minimal settings stub keep the legacy single-candidate behavior
+    unless they explicitly define ``FACELESS_SCRIPT_CANDIDATES``.
+    """
+    s = settings or get_settings()
+    count = max(1, min(4, int(getattr(
+        s, "FACELESS_SCRIPT_CANDIDATES", 1))))
+    prompt_version = str(getattr(
+        s, "FACELESS_PROMPT_VERSION", "script-doctor-v1"))[:64]
+    candidates: list[dict] = []
+    candidate_avoid = list(avoid or [])
+    for index in range(count):
+        extra_feedback = feedback
+        if index:
+            extra_feedback = ((feedback.strip() + "\n") if feedback.strip()
+                              else "")
+            extra_feedback += (
+                "Create a genuinely different execution from the prior "
+                "candidates: use another hook formula, framing, first visual "
+                "and story structure while preserving the factual topic.")
+        draft = await _write_one(
+            topic=topic, niche=niche, language=language, scenes=scenes,
+            seconds=seconds, seeds=seeds, feedback=extra_feedback,
+            settings=s, angle=angle, avoid=candidate_avoid)
+        reviewed = await _review_script(
+            draft, topic or niche, language, scenes, seconds, s)
+        reviewed["prompt_version"] = prompt_version
+        reviewed["candidate_number"] = index + 1
+        candidates.append(reviewed)
+        candidate_avoid.extend([
+            str(reviewed.get("title") or ""),
+            str(reviewed.get("hook") or ""),
+        ])
+
+    ranked = sorted(candidates, key=_winner_key, reverse=True)
+    winner = ranked[0]
+    summaries = []
+    for rank, candidate in enumerate(ranked, 1):
+        summaries.append(_candidate_summary(
+            candidate, rank, selected=candidate is winner))
+    winner["candidate_rank"] = 1
+    winner["candidate_count"] = len(candidates)
+    winner["candidate_scores"] = summaries
+    return winner
 
 
 async def agent_chat(prompt: str, settings=None, *, system: str = "",

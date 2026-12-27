@@ -343,6 +343,36 @@ class ReelIdea(Base):
                                                  onupdate=datetime.utcnow)
 
 
+class ReelEvaluation(Base):
+    """Quality evidence for one generated faceless reel.
+
+    This is separate from ``reel_ideas`` so existing installations get the
+    schema through ``create_all`` without an ALTER-table migration.
+    """
+
+    __tablename__ = "reel_evaluations"
+    __table_args__ = (UniqueConstraint("job_id", name="uq_reel_evaluation_job"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    user_id: Mapped[str] = mapped_column(String(64), default="local", index=True)
+    job_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    clip_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    quality_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    hook_score: Mapped[float] = mapped_column(Float, default=0.0)
+    rubric_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    candidates_json: Mapped[list] = mapped_column(JSON, default=list)
+    hook_formula: Mapped[str] = mapped_column(String(64), default="", index=True)
+    archetype: Mapped[str] = mapped_column(String(32), default="", index=True)
+    provider: Mapped[str] = mapped_column(String(64), default="")
+    prompt_version: Mapped[str] = mapped_column(String(64), default="")
+    candidate_rank: Mapped[int] = mapped_column(Integer, default=1)
+    rewritten: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow,
+                                                 index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow,
+                                                 onupdate=datetime.utcnow)
+
+
 class StateTransition(Base):
     """Append-only audit log for job/clip state changes."""
 
