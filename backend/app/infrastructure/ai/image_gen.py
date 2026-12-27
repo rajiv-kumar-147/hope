@@ -202,9 +202,15 @@ def _credit_error(label: str, detail: object) -> _ProviderError:
 
 async def _leonardo_with_key(prompt: str, dest: str, key: str,
                              negative: str = "") -> bool:
+    """Return True only when an image was written to ``dest``.
+
+    Failures raise retryable errors so the pool cooldowns this key and
+    rotates to the next Leonardo key instead of treating one bad key as
+    success and stopping.
+    """
     s = get_settings()
     if not key or not s.LEONARDO_MODEL_ID:
-        return False
+        raise _ProviderError("leonardo not configured", status_code=503)
     headers = {"Authorization": f"Bearer {key}"}
     body = {"prompt": prompt, "modelId": s.LEONARDO_MODEL_ID,
             "width": 576, "height": 1024, "num_images": 1,
@@ -219,25 +225,36 @@ async def _leonardo_with_key(prompt: str, dest: str, key: str,
         if r.status_code >= 400:
             if any(hint in (r.text or "").lower() for hint in _CREDIT_HINTS):
                 raise _http_error("leonardo", r)
-            return False
+            raise _ProviderError(f"leonardo create {r.status_code}",
+                                 status_code=503)
         gid = (r.json().get("sdGenerationJob") or {}).get("generationId")
         if not gid:
-            return False
+            raise _ProviderError("leonardo create returned no generation id",
+                                 status_code=503)
         for _ in range(40):
             await asyncio.sleep(3)
             g = await c.get(f"{_LEONARDO}/generations/{gid}", headers=headers)
             if g.status_code in (401, 402, 403, 429) or g.status_code >= 500:
                 raise _http_error("leonardo", g)
             if g.status_code >= 400:
-                continue
+                raise _ProviderError(f"leonardo poll {g.status_code}",
+                                     status_code=503)
             data = g.json().get("generations_by_pk") or {}
             if data.get("status") == "COMPLETE":
                 imgs = data.get("generated_images") or []
                 url = (imgs[0] or {}).get("url") if imgs else ""
-                return await _download(url, dest) if url else False
+                if not url:
+                    raise _ProviderError("leonardo complete with no image url",
+                                         status_code=503)
+                ok = await _download(url, dest)
+                if not ok:
+                    raise _ProviderError("leonardo image download failed",
+                                         status_code=503)
+                return True
             if data.get("status") == "FAILED":
-                return False
-    return False
+                raise _ProviderError("leonardo generation failed",
+                                     status_code=503)
+    raise _ProviderError("leonardo generation timed out", status_code=504)
 
 
 async def _leonardo(prompt: str, dest: str, negative: str = "") -> bool:
@@ -268,6 +285,14 @@ def _piapi_point_balance(balance: str) -> int | None:
 
 async def _piapi_with_key(prompt: str, dest: str, key: str,
                           negative: str = "") -> bool:
+    """Return True only when an image was written to ``dest``.
+
+    Every failure raises a retryable ``_ProviderError`` so the credential
+    pool cooldowns this key and rotates to the next one. A key that returns
+    ``False`` would be treated as success and never rotated — that burns one
+    key per generation instead of exhausting the pool before falling back to
+    stock.
+    """
     s = get_settings()
     model = getattr(s, "PIAPI_IMAGE_MODEL", "Qubico/flux1-schnell")
     timeout = max(30, int(getattr(s, "PIAPI_IMAGE_TIMEOUT_SECONDS", 180)))
@@ -283,7 +308,8 @@ async def _piapi_with_key(prompt: str, dest: str, key: str,
         if r.status_code in (401, 402, 403, 429) or r.status_code >= 500:
             raise _http_error("piapi", r)
         if r.status_code >= 400:
-            return False
+            raise _ProviderError(f"piapi create {r.status_code}: {r.text[:160]}",
+                                 status_code=503)
         payload = r.json() or {}
         data = payload.get("data") or {}
         status = str(data.get("status") or "").lower()
@@ -297,25 +323,35 @@ async def _piapi_with_key(prompt: str, dest: str, key: str,
             raise _ProviderError(f"piapi task rejected: {str(detail)[:200]}",
                                  status_code=503)
         if not tid:
-            return False
+            raise _ProviderError("piapi create returned no task_id",
+                                 status_code=503)
         while time.monotonic() < deadline:
             await asyncio.sleep(3)
             g = await c.get(f"{_PIAPI}/task/{tid}", headers=headers)
             if g.status_code in (401, 402, 403, 429) or g.status_code >= 500:
                 raise _http_error("piapi", g)
             if g.status_code >= 400:
-                continue
+                raise _ProviderError(f"piapi poll {g.status_code}",
+                                     status_code=503)
             task = (g.json() or {}).get("data") or {}
             st = str(task.get("status") or "").lower()
             if st in ("completed", "success", "succeeded"):
                 url = _find_image_url(task.get("output") or task)
-                return await _download(url, dest) if url else False
+                if not url:
+                    raise _ProviderError("piapi completed with no image url",
+                                         status_code=503)
+                ok = await _download(url, dest)
+                if not ok:
+                    raise _ProviderError("piapi image download failed",
+                                         status_code=503)
+                return True
             if st in ("failed", "error", "cancelled"):
                 detail = (task.get("error") or task.get("error_messages")
                           or task.get("output") or "")
                 if any(hint in str(detail).lower() for hint in _CREDIT_HINTS):
                     raise _credit_error("piapi", detail)
-                return False
+                raise _ProviderError(f"piapi task {st}: {str(detail)[:160]}",
+                                     status_code=503)
         raise _ProviderError("piapi image task timed out", status_code=504)
 
 
@@ -339,7 +375,7 @@ async def _piapi(prompt: str, dest: str, negative: str = "") -> bool:
 
 async def _unsplash_with_key(prompt: str, dest: str, key: str) -> bool:
     if not key:
-        return False
+        raise _ProviderError("unsplash key missing", status_code=503)
     query = _stock_query(prompt)
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.get(f"{_UNSPLASH}/photos/random",
@@ -349,11 +385,18 @@ async def _unsplash_with_key(prompt: str, dest: str, key: str) -> bool:
         if r.status_code in (401, 403, 429) or r.status_code >= 500:
             raise _http_error("unsplash", r)
         if r.status_code != 200:
-            return False
+            raise _ProviderError(f"unsplash {r.status_code}", status_code=503)
         data = r.json()
         url = ((data.get("urls") or {}).get("regular")
                or (data.get("urls") or {}).get("full"))
-        return await _download(url, dest) if url else False
+        if not url:
+            raise _ProviderError("unsplash response has no image url",
+                                 status_code=503)
+        ok = await _download(url, dest)
+        if not ok:
+            raise _ProviderError("unsplash image download failed",
+                                 status_code=503)
+        return True
 
 
 async def _unsplash(prompt: str, dest: str) -> bool:
@@ -368,7 +411,7 @@ async def _unsplash(prompt: str, dest: str) -> bool:
 
 async def _pexels_with_key(prompt: str, dest: str, key: str) -> bool:
     if not key:
-        return False
+        raise _ProviderError("pexels key missing", status_code=503)
     query = _stock_query(prompt)
     async with httpx.AsyncClient(timeout=30) as c:
         r = await c.get(_PEXELS, headers={"Authorization": key},
@@ -377,13 +420,19 @@ async def _pexels_with_key(prompt: str, dest: str, key: str) -> bool:
         if r.status_code in (401, 403, 429) or r.status_code >= 500:
             raise _http_error("pexels", r)
         if r.status_code != 200:
-            return False
+            raise _ProviderError(f"pexels {r.status_code}", status_code=503)
         photos = r.json().get("photos") or []
         if not photos:
-            return False
+            raise _ProviderError("pexels no photos for query", status_code=503)
         src = photos[0].get("src") or {}
         url = src.get("portrait") or src.get("large2x") or src.get("original")
-        return await _download(url, dest) if url else False
+        if not url:
+            raise _ProviderError("pexels photo has no url", status_code=503)
+        ok = await _download(url, dest)
+        if not ok:
+            raise _ProviderError("pexels image download failed",
+                                 status_code=503)
+        return True
 
 
 async def _pexels(prompt: str, dest: str) -> bool:
