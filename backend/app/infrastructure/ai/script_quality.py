@@ -339,8 +339,179 @@ def hook_score(text: str, language: str = "English") -> dict:
     return result
 
 
+_PERIOD_WORDS = {
+    "day": "day", "daily": "day", "month": "month", "monthly": "month",
+    "year": "year", "yearly": "year", "annual": "year", "annum": "year",
+}
+_MULT = {"k": 1000, "lakh": 100000, "lakhs": 100000, "crore": 10000000,
+         "crores": 10000000, "million": 1000000, "mn": 1000000}
+_NUM_TOKEN_RE = re.compile(
+    r"(\d[\d,]*(?:\.\d+)?)\s*(k|lakh|lakhs|crore|crores|million|mn)?\b",
+    re.I)
+# A money figure is only a "rate" when it carries a currency marker (₹, Rs,
+# $, rupees, dollars) or an explicit "a/per day|month|year" suffix. Bare
+# numbers ("60 days", "scene 4") must never be read as rupee amounts.
+_PWORD_RE = re.compile(
+    r"\b(day|daily|month|monthly|year|yearly|annual|annum)\b", re.I)
+_CUR_PREFIX_RE = re.compile(
+    r"(?:₹|rs\.?|inr|\$)\s*(\d[\d,]*(?:\.\d+)?)\s*"
+    r"(k|lakhs?|crores?|million|mn)?\b", re.I)
+_CUR_SUFFIX_RE = re.compile(
+    r"(\d[\d,]*(?:\.\d+)?)\s*(k|lakhs?|crores?|million|mn)?\s*"
+    r"(?:rupees?|rupaye|rs\.?|dollars?|usd)\b", re.I)
+_BARE_RATE_RE = re.compile(
+    r"(\d[\d,]*(?:\.\d+)?)\s*(k|lakhs?|crores?|million|mn)?\s*"
+    r"(?:a|an|per|every|each|/)\s*(day|daily|month|monthly|year|yearly|"
+    r"annual|annum)\b", re.I)
+# How one period converts to another (day -> month -> year).
+_PERIOD_FACTOR = {("day", "month"): 30.0, ("month", "year"): 12.0,
+                  ("day", "year"): 365.0}
+
+
+def _to_float(num: str, suffix: str = "") -> float:
+    try:
+        value = float(str(num).replace(",", ""))
+    except (TypeError, ValueError):
+        return 0.0
+    if suffix:
+        value *= _MULT.get(suffix.lower(), 1)
+    return value
+
+
+def _numbers(text: str) -> list[float]:
+    """All plain numbers in text; ₹1,825 / 14.4k / 2 lakh are normalised."""
+    out = []
+    for num, suffix in _NUM_TOKEN_RE.findall(str(text or "")):
+        value = _to_float(num, suffix or "")
+        if value:
+            out.append(value)
+    return out
+
+
+def _same_amount(a: float, b: float) -> bool:
+    return abs(a - b) <= max(1.0, 0.01 * max(abs(a), abs(b)))
+
+
+def _fmt_amount(value: float) -> str:
+    if abs(value - round(value)) < 0.01:
+        return f"{int(round(value)):,}"
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _add_rate(rates: dict[str, list[float]], period: str, value: float) -> None:
+    if value and not any(_same_amount(value, v) for v in rates[period]):
+        rates[period].append(value)
+
+
+def _period_rates(text: str) -> dict[str, list[float]]:
+    """Money figures tied to a day/month/year period, e.g. ₹25 a day.
+
+    Works sentence by sentence: every currency figure is assigned to the
+    nearest period word in the same sentence, so a sentence that states both
+    "40 rupees a day" and "1200 rupees a month" maps each amount correctly.
+    """
+    rates: dict[str, list[float]] = {"day": [], "month": [], "year": []}
+    for sentence in re.split(r"[.!?;\n]+", str(text or "")):
+        if not sentence.strip():
+            continue
+        periods = [(m.start(), _PERIOD_WORDS[m.group(1).lower()])
+                   for m in _PWORD_RE.finditer(sentence)]
+        if periods:
+            for pattern in (_CUR_PREFIX_RE, _CUR_SUFFIX_RE):
+                for m in pattern.finditer(sentence):
+                    value = _to_float(m.group(1), m.group(2) or "")
+                    if not value:
+                        continue
+                    mid = (m.start() + m.end()) / 2
+                    period = min(periods, key=lambda p: abs(p[0] - mid))[1]
+                    _add_rate(rates, period, value)
+        for num, suffix, period in _BARE_RATE_RE.findall(sentence):
+            _add_rate(rates, _PERIOD_WORDS[period.lower()],
+                      _to_float(num, suffix or ""))
+    return rates
+
+
+_TOPIC_PERIOD_RE = (
+    ("year", re.compile(r"\b(yearly|annual|annum|year|per year|a year)\b",
+                        re.I)),
+    ("month", re.compile(r"\b(monthly|month|per month|a month)\b", re.I)),
+    ("day", re.compile(r"\b(daily|day|per day|a day)\b", re.I)),
+)
+
+
+def _topic_period(topic: str) -> str:
+    text = str(topic or "")
+    for period, pattern in _TOPIC_PERIOD_RE:
+        if pattern.search(text):
+            return period
+    return ""
+
+
+def _math_issues(narrations: list[str], caption: str, topic: str) -> list[str]:
+    """Catch wrong arithmetic, caption totals and ignored topic figures."""
+    issues: list[str] = []
+    joined = " ".join(narrations)
+    rates = _period_rates(joined)
+    pairs = list(_PERIOD_FACTOR.items())
+    if rates.get("month"):
+        # day x 30 = month and month x 12 = year are the exact chain; the
+        # day x 365 shortcut is only for scripts that skip the monthly total.
+        pairs = [p for p in pairs if p[0] != ("day", "year")]
+    for (unit, target), factor in pairs:
+        lows, highs = rates.get(unit) or [], rates.get(target) or []
+        if not lows or not highs:
+            continue
+        ok = any(
+            abs(hi - lo * factor) <= max(1.0, 0.15 * lo * factor)
+            for lo in lows for hi in highs)
+        if not ok:
+            lo = lows[0]
+            hi = highs[0]
+            issues.append(
+                f"arithmetic does not add up: {_fmt_amount(lo)} a {unit} is "
+                f"about {_fmt_amount(round(lo * factor))} a {target}, not "
+                f"{_fmt_amount(hi)}; recompute every figure from one base")
+            break
+
+    narr_nums = _numbers(joined)
+    cap_nums = _numbers(caption)
+    orphans = [n for n in cap_nums
+               if not any(_same_amount(n, m) for m in narr_nums)]
+    if narr_nums and orphans:
+        issues.append(
+            f"caption says {_fmt_amount(orphans[0])} but the narration never "
+            "does; the caption may only repeat a figure from the script")
+
+    topic_nums = _numbers(topic)
+    if topic_nums and narr_nums and not any(
+            _same_amount(t, m) for t in topic_nums for m in narr_nums):
+        issues.append(
+            f"the topic's figure {_fmt_amount(topic_nums[0])} never appears "
+            "in the narration; build the script around it")
+        return issues
+    topic_period = _topic_period(topic)
+    if topic_nums and topic_period:
+        target = topic_nums[0]
+        day, month, year = (rates.get("day") or [], rates.get("month") or [],
+                            rates.get("year") or [])
+        candidates: list[float] = []
+        if topic_period == "year":
+            candidates += year + [v * 12 for v in month] + [v * 365 for v in day]
+        elif topic_period == "month":
+            candidates += month + [v * 30 for v in day]
+        else:
+            candidates += day
+        if candidates and not any(
+                abs(c - target) <= max(1.0, 0.15 * target) for c in candidates):
+            issues.append(
+                f"the topic promises {_fmt_amount(target)} a {topic_period} but "
+                f"the script's numbers work out to {_fmt_amount(candidates[0])} "
+                f"a {topic_period}; build every figure from the topic's amount")
+    return issues
+
+
 def lint_script(script: dict, seconds: int, scenes: int,
-                language: str = "English") -> list[str]:
+                language: str = "English", topic: str = "") -> list[str]:
     """Return concrete issues to send back into the retry feedback."""
     issues: list[str] = []
     sc = [s for s in (script.get("scenes") or []) if isinstance(s, dict)]
@@ -398,7 +569,9 @@ def lint_script(script: dict, seconds: int, scenes: int,
         if w not in _STOP}
     if hook_words and not (hook_words & last_words):
         issues.append("end line should echo one word from the hook (loop)")
-    return issues[:8]
+    caption = str(script.get("caption") or "")
+    issues.extend(_math_issues(narrations, caption, str(topic or "")))
+    return issues[:10]
 
 
 __all__ = ["HOOK_FORMULAS", "HOOK_MIN_SCORE", "formula_bank", "hook_score",

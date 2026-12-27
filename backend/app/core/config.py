@@ -166,8 +166,12 @@ class Settings(BaseSettings):
     FACELESS_FPS: int = 30
     FACELESS_CAPTION_FONT: str = "DejaVu Sans"
     FACELESS_HINDI_CAPTION_FONT: str = "Nirmala UI"
-    SCRIPT_PROVIDERS: str = "nova,nvidia,groq,cohere,gemini"
-    IMAGE_PROVIDERS: str = "stability,leonardo,piapi,pollinations,unsplash,pexels"
+    SCRIPT_PROVIDERS: str = "nova,nvidia,groq,cohere,gemini,mistral,upstage"
+    # Only stock + colour card are safe out of the box: stability image
+    # endpoints are retired (410), leonardo keys are out of tokens, piapi
+    # returns 500 and replicate has no credit. pollinations is opt-in only
+    # (it ignores SFW prompts and watermarks).
+    IMAGE_PROVIDERS: str = "unsplash,pexels"
     # Text-to-video: best paid model first, free stock/ffmpeg last.
     VIDEO_PROVIDERS: str = "kling,piapi,replicate,pexels,slideshow"
     VIDEO_TIMEOUT_SECONDS: int = 600
@@ -178,7 +182,7 @@ class Settings(BaseSettings):
     PIAPI_KLING_VERSION: str = "2.6"
     REPLICATE_VIDEO_MODEL: str = "minimax/video-01"
     REPLICATE_VIDEO_FALLBACKS: str = ""
-    TTS_PROVIDERS: str = "elevenlabs,sarvam"
+    TTS_PROVIDERS: str = "elevenlabs,sarvam,deepgram"
     MUSIC_ENABLED: bool = False
     MUSIC_VOLUME: float = 0.10
 
@@ -202,6 +206,9 @@ class Settings(BaseSettings):
     GEMINI_SCRIPT_MODEL: str = "gemini-2.0-flash"
     COHERE_SCRIPT_MODEL: str = "command-r-plus-08-2024"
     CEREBRAS_SCRIPT_MODEL: str = "gpt-oss-120b"
+    MISTRAL_API_KEY: str = ""
+    MISTRAL_SCRIPT_MODEL: str = "mistral-small-latest"
+    UPSTAGE_SCRIPT_MODEL: str = "solar-mini4"
 
     # Images
     STABILITY_API_KEY: str = ""
@@ -229,6 +236,10 @@ class Settings(BaseSettings):
     ELEVENLABS_MODEL: str = "eleven_multilingual_v2"
     ELEVENLABS_MODEL_FALLBACKS: str = "eleven_turbo_v2_5,eleven_flash_v2_5"
     SARVAM_API_KEY: str = ""
+    # Deepgram Aura TTS (16 valid pool keys; fast, clean English voice).
+    DEEPGRAM_API_KEY: str = ""
+    DEEPGRAM_TTS_MODEL: str = "aura-asteria-en"
+    DEEPGRAM_TTS_MODEL_FALLBACKS: str = "aura-luna-en,aura-orion-en"
     # bulbul:v3 is the current model; v2 is deprecated but kept as a
     # fallback. Speakers differ per model, so the chain below includes
     # both v3 and v2 voices and each is tried against each model.
@@ -291,8 +302,8 @@ class Settings(BaseSettings):
     # behavior.
     CREDENTIALS_PROVIDER_ALLOWLIST: str = (
         "nvidia,nova,gemini,groq,cohere,cerebras,stability,leonardo,piapi,"
-        "unsplash,replicate,elevenlabs,sarvam,assemblyai,voyage,upstage,"
-        "weatherapi,pexels,tmdb,kling,openrouter")
+        "unsplash,replicate,elevenlabs,sarvam,deepgram,assemblyai,voyage,"
+        "upstage,mistral,weatherapi,pexels,tmdb,kling,openrouter")
     # Periodic, read-only validation of the keys Hope actually uses. State is
     # local (never written back to the scanner DB). Invalid 401/403 keys are
     # quarantined in-process; 429/5xx failures get a short cooldown.

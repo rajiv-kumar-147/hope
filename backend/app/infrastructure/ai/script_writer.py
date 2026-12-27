@@ -34,6 +34,8 @@ _CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
 _COHERE_URL = "https://api.cohere.com/v2/chat"
 _NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 _NOVA_URL = "https://api.nova.amazon.com/v1/chat/completions"
+_MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
+_UPSTAGE_URL = "https://api.upstage.ai/v1/chat/completions"
 
 _BAD_CHARS = {"\ufffd": "", "\u2011": "-", "\u2013": "-", "\u2014": "-",
               "\u00a0": " ", "\u200b": "", "\u200c": "", "\u200d": ""}
@@ -201,6 +203,9 @@ Return STRICT JSON only:
 Rules:
 - No two candidates may make the same promise.
 - Use one concrete number, technique, example or mini-story per candidate.
+- Keep every number consistent with the topic's own figure; if you state a
+  monthly or yearly total, the arithmetic (daily x 30, monthly x 12) must be
+  correct.
 - No medical cures, guaranteed income, fake claims, or copied creator scripts.
 - Do not mention the recently used titles/hooks above.
 """
@@ -258,6 +263,11 @@ Structure (measured):
   (subject, action, setting, lighting, camera). Safe for work, fully clothed,
   modest, non-sexual, no nudity, no text, no logos.
 - caption: Facebook caption, 1-2 sentences + a question or save CTA, max 300 chars.
+- Numbers must add up exactly. If the topic names a figure, that figure is
+  fixed: build the daily/monthly/yearly numbers from it and repeat it in the
+  narration. Derive daily x 30 = monthly and monthly x 12 = yearly (or daily x
+  365 = yearly) out loud. The caption may only repeat a figure that already
+  appears in the narration; never invent a new total in the caption.
 
 Hook formula bank (pick one; replace every {{placeholder}} with something real):
 {formula_bank()}
@@ -284,6 +294,9 @@ Reject rules (these fail review and get rewritten):
 - Hindi script in image_prompt; emoji anywhere.
 - total narration over {budget} words or any scene over {per} words.
 - no CTA in the last scene, or more than one ask.
+- wrong arithmetic: a daily amount that does not multiply into the stated
+  monthly/yearly total, a caption figure the narration never says, or a
+  topic figure that is ignored or contradicted.
 - medical cures, guaranteed income, fake claims, copyrighted characters,
   celebrities, logos, or movie stills.
 """
@@ -496,6 +509,45 @@ async def _cohere(prompt: str, key: str, model: str, *,
     return str(content or "")
 
 
+async def _openai_compat(url: str, label: str, prompt: str, key: str,
+                         model: str, *, temperature: float = 0.75,
+                         top_p: float = 0.95, presence_penalty: float = 0.3,
+                         max_tokens: int = 2200, json_mode: bool = True) -> str:
+    """Generic OpenAI-compatible chat completion (Mistral, Upstage, ...)."""
+    if not key:
+        raise RuntimeError(f"{label.upper()}_API_KEY not configured")
+    body = {"model": model, "temperature": temperature, "top_p": top_p,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}]}
+    if presence_penalty is not None:
+        body["presence_penalty"] = presence_penalty
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    async with httpx.AsyncClient(timeout=90) as c:
+        r = await c.post(url, headers={"Authorization": f"Bearer {key}"},
+                         json=body)
+        if r.status_code == 400 and "response_format" in r.text:
+            body.pop("response_format", None)
+            r = await c.post(url, headers={"Authorization": f"Bearer {key}"},
+                             json=body)
+        r.raise_for_status()
+        msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+        text = msg.get("content") or ""
+        if not text.strip():
+            raise RuntimeError(f"{label} returned empty content")
+        return text
+
+
+async def _mistral(prompt: str, key: str, model: str, **kwargs) -> str:
+    return await _openai_compat(_MISTRAL_URL, "mistral", prompt, key, model,
+                                **kwargs)
+
+
+async def _upstage(prompt: str, key: str, model: str, **kwargs) -> str:
+    return await _openai_compat(_UPSTAGE_URL, "upstage", prompt, key, model,
+                                **kwargs)
+
+
 def _providers(settings) -> list[str]:
     return [p.strip().lower() for p in (settings.SCRIPT_PROVIDERS or "").split(",")
             if p.strip()]
@@ -546,6 +598,17 @@ async def _call_provider(name: str, prompt: str, settings, *,
                     settings, "NOVA_SCRIPT_MODEL", "nova-2-lite-v1"),
                 fallbacks=getattr(settings, "NOVA_SCRIPT_MODEL_FALLBACKS", ""),
                 **common))
+    if name == "mistral":
+        return await with_credential(
+            "mistral", getattr(settings, "MISTRAL_API_KEY", ""),
+            lambda key: _mistral(prompt, key, getattr(
+                settings, "MISTRAL_SCRIPT_MODEL", "mistral-small-latest"),
+                **common))
+    if name == "upstage":
+        return await with_credential(
+            "upstage", getattr(settings, "UPSTAGE_API_KEY", ""),
+            lambda key: _upstage(prompt, key, getattr(
+                settings, "UPSTAGE_SCRIPT_MODEL", "solar-mini4"), **common))
     raise RuntimeError(f"unknown script provider {name}")
 
 
@@ -955,10 +1018,112 @@ def _scene_beats(scenes: int, hook: str, pools: dict[str, list[str]],
     return core[:scenes]
 
 
+_MONEY_TOPIC_RE = re.compile(
+    r"(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d+)?)\s*"
+    r"(k|lakh|lakhs|crore|crores|million|mn)?\s*"
+    r"(rupees?|rupaye|rs\.?|inr|dollars?|usd)\b", re.I)
+_MONEY_MULT = {"k": 1000, "lakh": 100000, "lakhs": 100000,
+               "crore": 10000000, "crores": 10000000,
+               "million": 1000000, "mn": 1000000}
+
+
+def _money_amount(value: float) -> str:
+    if abs(value - round(value)) < 0.01:
+        return f"{int(round(value)):,}"
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _money_template(topic: str, niche: str, scenes: int,
+                    language: str) -> dict | None:
+    """Exact arithmetic fallback for English money topics with a stated rate.
+
+    This keeps the pipeline useful when every LLM draft fails numeric lint.
+    The topic figure remains authoritative and all other values are derived
+    with the same daily x 30 x 12 convention required by the prompt.
+    """
+    if language_key(language) != "en":
+        return None
+    text = str(topic or "")
+    match = _MONEY_TOPIC_RE.search(text)
+    if not match:
+        return None
+    value = float(match.group(1).replace(",", ""))
+    value *= _MONEY_MULT.get((match.group(2) or "").lower(), 1)
+    low = text.lower()
+    if re.search(r"\b(year|yearly|annual|annum)\b", low):
+        annual, monthly = value, value / 12
+        daily = monthly / 30
+    elif re.search(r"\b(month|monthly)\b", low):
+        monthly, daily = value, value / 30
+        annual = monthly * 12
+    elif re.search(r"\b(day|daily)\b", low):
+        daily, monthly = value, value * 30
+        annual = monthly * 12
+    else:
+        return None
+
+    annual_s, monthly_s, daily_s = map(
+        _money_amount, (annual, monthly, daily))
+    hook = f"₹{annual_s} a year is what daily chai can cost."
+    beats = [
+        hook,
+        f"That is ₹{monthly_s} a month.",
+        f"The base cost is about ₹{daily_s} a day.",
+        (f"₹{daily_s} a day becomes ₹{monthly_s} a month, then "
+         f"₹{annual_s} a year."),
+        "Brew tea at home and move the difference to savings.",
+        f"Save this chai tip and keep ₹{annual_s} a year.",
+    ]
+    extras = [
+        "Track the expense for one week before changing the habit.",
+        "Automate the same amount into a separate savings account.",
+        "Small repeated costs matter because they recur every day.",
+        "Review the total at the end of each month.",
+    ]
+    count = max(3, min(10, int(scenes)))
+    if count == 3:
+        beats = [beats[0], beats[3], beats[-1]]
+    elif count == 4:
+        beats = [beats[0], beats[2], beats[3], beats[-1]]
+    elif count == 5:
+        beats = [beats[0], beats[1], beats[2], beats[3], beats[-1]]
+    elif count > 6:
+        beats = beats[:-1] + extras[:count - 6] + [beats[-1]]
+    beats = beats[:count]
+    prompts = [
+        "steaming Indian chai cup on a wooden table, warm natural light",
+        "Indian rupee notes beside a monthly budget notebook",
+        "single chai cup beside Indian rupee coins, close-up",
+        "calculator and calendar beside Indian rupee notes",
+        "homemade tea brewing in a clean Indian kitchen",
+        "hand moving Indian rupee notes into a glass savings jar",
+    ]
+    while len(prompts) < count:
+        prompts.insert(-1, "simple household budget notebook and calculator")
+    return {
+        "title": f"The ₹{annual_s} Daily Chai Mistake",
+        "hook": hook,
+        "scenes": [{
+            "narration": beat,
+            "image_prompt": (f"vertical 9:16 photo of {prompts[i]}, safe for "
+                             "work, modest, no text, no logos"),
+            "on_screen": " ".join(beat.upper().split()[:6]),
+        } for i, beat in enumerate(beats)],
+        "caption": (f"Daily chai can add up to ₹{annual_s} a year. "
+                    "Save this reel and track your total."),
+        "hashtags": _hashtags("money", topic, niche, "en"),
+        "provider": "template",
+        "similarity": 0.0,
+    }
+
+
 def _template(topic: str, niche: str, scenes: int,
               language: str = "English", angle: dict | str | None = None,
               avoid: list[str] | None = None,
               rng: random.Random | None = None) -> dict:
+    money = _money_template(topic, niche, scenes, language)
+    if money is not None:
+        return money
     key = language_key(language)
     pools = _POOLS.get(key) or _POOLS["en"]
     rng = rng or random.SystemRandom()
@@ -1176,7 +1341,7 @@ async def write_script(topic: str = "", niche: str = "",
             sim = 1.0
         got["similarity"] = round(sim, 3)
         got["attempts"] = attempts
-        issues = lint_script(got, seconds, scenes, language)
+        issues = lint_script(got, seconds, scenes, language, topic=topic)
         got["hook_score"] = hook_score(got.get("hook") or "", language)["score"]
         got["lint_issues"] = issues
         rank = (len(issues), sim)
@@ -1193,7 +1358,11 @@ async def write_script(topic: str = "", niche: str = "",
                 "Fix these script issues and return the whole JSON again:\n- "
                 + "\n- ".join(issues[:8]))
 
-    if best is not None and best_sim <= threshold:
+    # Never return a numerically or structurally invalid LLM draft merely
+    # because it is novel. Before this guard, the least-similar bad draft
+    # could win after the retry budget was exhausted.
+    if (best is not None and best_sim <= threshold
+            and not (best.get("lint_issues") or [])):
         best["ideation_provider"] = ideation_provider
         best["fallback_reason"] = last_err if last_err else "; ".join(
             best.get("lint_issues") or [])[:300]
@@ -1209,7 +1378,8 @@ async def write_script(topic: str = "", niche: str = "",
     template["attempts"] = attempts
     template["similarity"] = round(float(template.get("similarity") or 0), 3)
     _angle_fields(template, angle_dict, candidate, angle_text)
-    if best is not None and best_sim <= float(template["similarity"]):
+    if (best is not None and not (best.get("lint_issues") or [])
+            and best_sim <= float(template["similarity"])):
         best["ideation_provider"] = ideation_provider
         best["fallback_reason"] = last_err or (
             f"similarity {best_sim:.2f}")

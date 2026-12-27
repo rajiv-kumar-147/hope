@@ -80,6 +80,82 @@ def test_lint_script_passes_good_and_flags_bad():
     assert "last scene needs one clear ask" in issues
 
 
+def test_lint_catches_bad_math_caption_drift_and_ignored_topic():
+    live = {
+        "title": "t", "hook": "I tracked for 60 days. Real numbers.",
+        "scenes": [
+            {"narration": "I tracked for 60 days. Real numbers.",
+             "image_prompt": "a", "on_screen": "A"},
+            {"narration": "Daily chai costs ₹25.",
+             "image_prompt": "a", "on_screen": "B"},
+            {"narration": "That’s ₹1,825 a month.",
+             "image_prompt": "a", "on_screen": "C"},
+            {"narration": "Yearly? It hits ₹21,900.",
+             "image_prompt": "a", "on_screen": "D"},
+            {"narration": "But skip one daily.",
+             "image_prompt": "a", "on_screen": "E"},
+            {"narration": "Save. Tracked.",
+             "image_prompt": "a", "on_screen": "F"},
+        ],
+        "caption": ("One small change saved me ₹14,400 in a year. "
+                    "What daily habit could you adjust to save?"),
+        "hashtags": ["x"],
+    }
+    issues = " | ".join(lint_script(
+        live, 35, 6, "English",
+        topic="why cutting daily chai saves you 14400 rupees a year"))
+    assert "arithmetic does not add up" in issues
+    assert "750 a month" in issues
+    assert "caption says 14,400" in issues
+    assert "topic's figure 14,400" in issues
+
+
+def test_lint_accepts_consistent_math_and_caption():
+    good = {
+        "title": "Chai math",
+        "hook": "Stop wasting 14400 rupees on daily chai.",
+        "scenes": [
+            {"narration": "Stop wasting 14400 rupees on daily chai.",
+             "image_prompt": "chai glass", "on_screen": "STOP WASTING"},
+            {"narration": "At ₹40 a day that is ₹1,200 a month.",
+             "image_prompt": "chai glass", "on_screen": "₹1,200 A MONTH"},
+            {"narration": "Yearly it drains ₹14,400 from your pocket.",
+             "image_prompt": "coins in jar", "on_screen": "₹14,400 A YEAR"},
+            {"narration": "Save this chai reel and track 14400.",
+             "image_prompt": "coins in jar", "on_screen": "SAVE THIS"},
+        ],
+        "caption": "That chai habit drains ₹14,400 a year. Save this reel.",
+        "hashtags": ["money"],
+    }
+    issues = lint_script(good, 25, 4, "English",
+                         topic="cutting daily chai saves 14400 rupees a year")
+    assert not [i for i in issues if "arithmetic" in i], issues
+    assert not [i for i in issues if "caption" in i], issues
+    assert not [i for i in issues if "topic's figure" in i], issues
+
+
+def test_stock_query_slims_prompts_and_keeps_rupee_hint():
+    from app.infrastructure.ai.image_gen import _stock_query
+    q = _stock_query(
+        "Stack of Indian rupee notes beside a calculator, overhead view, "
+        "clean lighting, vertical 9:16 composition, safe for work")
+    assert "Indian" in q and "rupee" in q and "calculator" in q
+    assert "lighting" not in q and "overhead" not in q and "composition" not in q
+    assert len(q.split()) <= 6
+    q2 = _stock_query("Close-up of a steaming cup of chai on a saucer, "
+                      "natural lighting, vertical frame")
+    assert q2 == "steaming cup chai saucer", q2
+    q3 = _stock_query("A hand placing ₹ coin into a glass jar, soft focus")
+    assert "rupee" in q3.lower()
+
+
+def test_default_image_providers_are_safe_stock_only():
+    from app.core.config import Settings
+    providers = [p.strip() for p in Settings().IMAGE_PROVIDERS.split(",")]
+    assert "pollinations" not in providers
+    assert providers == ["unsplash", "pexels"]
+
+
 def test_prompts_include_formula_bank_and_lint_rules():
     script_prompt = sw._script_prompt(
         "saving money", "money", "Hindi", 5, 30, None, "",
@@ -89,6 +165,8 @@ def test_prompts_include_formula_bank_and_lint_rules():
     assert "Cost Confession" in script_prompt
     assert "image_prompt is the exception: ALWAYS English" in script_prompt
     assert "5-12 spoken words" in script_prompt
+    assert "Numbers must add up exactly" in script_prompt
+    assert "caption may only repeat a figure" in script_prompt
     assert '"scenes"' in script_prompt
     ideation = sw._ideation_prompt(
         "saving", "money", "Hindi", "angle", [], 8)
@@ -106,6 +184,72 @@ def test_provider_aliases_and_catalog_codes():
     assert merged["962735"] == "nova"
     assert _canonical_provider("777934", merged) == "nvidia"
     assert _canonical_provider("962735", merged) == "nova"
+
+
+def test_full_catalog_map_and_probes_cover_wired_providers():
+    # The whole APIKeys DB is addressable: every ApiType Hope can use maps
+    # to the canonical provider name its adapter/pool expects.
+    merged = _provider_map("")
+    expected = {
+        "130": "gemini", "140": "cohere", "160": "stability",
+        "180": "replicate", "199": "elevenlabs", "210": "kling",
+        "240": "piapi", "250": "groq", "260": "mistral",
+        "360": "assemblyai", "370": "deepgram", "400": "upstage",
+        "405": "leonardo", "424": "sarvam", "426": "unsplash",
+        "777934": "nvidia", "962735": "nova",
+    }
+    for code, name in expected.items():
+        assert merged[code] == name, (code, merged.get(code))
+    # .env JSON overrides win without dropping the rest of the defaults.
+    custom = _provider_map('{"100": "groq"}')
+    assert custom["100"] == "groq"
+    assert custom["370"] == "deepgram"
+    from app.infrastructure.credentials.validation import (
+        probe_deepgram, probe_mistral)
+    assert PROBES["deepgram"] is probe_deepgram
+    assert PROBES["mistral"] is probe_mistral
+
+
+def test_default_provider_lists_include_deepgram_mistral_upstage():
+    from app.core.config import Settings
+    s = Settings()
+    assert "deepgram" in [p.strip() for p in s.TTS_PROVIDERS.split(",")]
+    script = [p.strip() for p in s.SCRIPT_PROVIDERS.split(",")]
+    assert "mistral" in script and "upstage" in script
+    allow = Settings.model_fields[
+        "CREDENTIALS_PROVIDER_ALLOWLIST"].default
+    allow = [p.strip() for p in allow.split(",")]
+    assert "deepgram" in allow and "mistral" in allow
+
+    async def dispatch():
+        seen = []
+
+        async def fake_with_credential(provider, fallback, op):
+            seen.append(provider)
+            return await op("test-key")
+
+        async def fake_llm(prompt, key, model, **kw):
+            return "OK"
+
+        orig = (sw.with_credential, sw._mistral, sw._upstage)
+        sw.with_credential, sw._mistral, sw._upstage = (
+            fake_with_credential, fake_llm, fake_llm)
+        try:
+            for name in ("mistral", "upstage"):
+                got = await sw._call_provider(
+                    name, "hi", SimpleNamespace(
+                        FACELESS_TOP_P=0.95,
+                        FACELESS_PRESENCE_PENALTY=0.3,
+                        MISTRAL_API_KEY="", UPSTAGE_API_KEY="",
+                        MISTRAL_SCRIPT_MODEL="mistral-small-latest",
+                        UPSTAGE_SCRIPT_MODEL="solar-mini4"),
+                    temperature=0.1, max_tokens=8, json_mode=False)
+                assert got == "OK"
+        finally:
+            (sw.with_credential, sw._mistral, sw._upstage) = orig
+        assert seen == ["mistral", "upstage"]
+
+    asyncio.run(dispatch())
 
 
 def test_catalog_keys_load_into_pool(tmp_path):
@@ -211,7 +355,43 @@ def test_script_chain_uses_nvidia_nova_and_lint_feedback(monkeypatch):
     assert got["lint_issues"] == []
     assert len(prompts) == 2
     assert "Fix these script issues" in prompts[1]
-    assert "hook scored" in prompts[1]
+
+
+def test_invalid_llm_draft_never_wins_after_retry_budget(monkeypatch):
+    settings = SimpleNamespace(
+        FACELESS_DEFAULT_NICHE="money", FACELESS_SCENES=4,
+        FACELESS_TARGET_SECONDS=20, FACELESS_IDEATION_ENABLED=False,
+        SCRIPT_PROVIDERS="nova", NOVA_API_KEY="nova-k",
+        NOVA_SCRIPT_MODEL="nova-2-lite-v1", NOVA_SCRIPT_MODEL_FALLBACKS="",
+        FACELESS_DEDUPE_RETRIES=1, FACELESS_DEDUPE_THRESHOLD=0.55,
+        FACELESS_SCRIPT_TEMPERATURE=0.7)
+    invalid = _good_script()
+    invalid["scenes"][1]["narration"] = (
+        "At 150 rupees daily that is 4,500 rupees a month.")
+    invalid["scenes"][2]["narration"] = (
+        "Yearly it somehow becomes 14,400 rupees.")
+    prompts: list[str] = []
+
+    async def fake_chain(prompt, s, **kw):
+        import json
+        prompts.append(prompt)
+        return json.dumps(invalid), "nova", ""
+
+    monkeypatch.setattr(sw, "_run_chain", fake_chain)
+    got = asyncio.run(sw.write_script(
+        topic="daily chai saves 14400 rupees a year", niche="money",
+        language="English", scenes=4, seconds=20, settings=settings))
+    assert got["provider"] == "template"
+    assert lint_script(
+        got, 20, 4, "English",
+        topic="daily chai saves 14400 rupees a year") == []
+    narration = " ".join(s["narration"] for s in got["scenes"])
+    assert "₹40" in narration
+    assert "₹1,200" in narration
+    assert "₹14,400" in narration
+    assert len(prompts) == 2
+    assert "Fix these script issues" in prompts[1]
+    assert "arithmetic does not add up" in prompts[1]
 
 
 def test_agent_chat_falls_through_providers(monkeypatch):

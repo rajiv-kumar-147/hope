@@ -15,10 +15,26 @@ _pool: CredentialPool | None = None
 _validator: CredentialValidator | None = None
 
 
-# ApiType codes from the scanner catalog DB (ApiTypeEnum.CatalogNvidia /
-# CatalogNova). Merged under any CREDENTIALS_PROVIDER_MAP from .env so the
-# two keys load without editing every deployment's env file.
-_API_TYPE_DEFAULTS = {"777934": "nvidia", "962735": "nova"}
+# ApiType codes from the scanner catalog DB (ApiTypeEnum, see
+# docs/UNSECURED_API_KEYS_DB.md section 7). Merged under any
+# CREDENTIALS_PROVIDER_MAP from .env so the whole DB is addressable by the
+# canonical provider names Hope's adapters use.
+_API_TYPE_DEFAULTS = {
+    "100": "openai", "120": "anthropic", "130": "gemini", "140": "cohere",
+    "150": "huggingface", "160": "stability", "180": "replicate",
+    "190": "together", "198": "deepseek", "199": "elevenlabs",
+    "207": "xai", "208": "fireworks", "210": "kling", "215": "pollo",
+    "220": "runway", "230": "a2e", "240": "piapi", "250": "groq",
+    "260": "mistral", "270": "openrouter", "280": "perplexity",
+    "290": "cerebras", "300": "voyage", "310": "bedrock",
+    "320": "azureopenai", "350": "ai21", "360": "assemblyai",
+    "370": "deepgram", "380": "jina", "400": "upstage",
+    "405": "leonardo", "410": "sendgrid", "415": "fal", "420": "runpod",
+    "422": "tavily", "424": "sarvam", "426": "unsplash", "430": "slack",
+    "440": "facebook", "490": "github", "600": "mapbox",
+    "610": "weatherapi",
+    "777934": "nvidia", "962735": "nova",
+}
 
 
 def _provider_map(raw: str) -> dict[str, str]:

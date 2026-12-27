@@ -31,6 +31,45 @@ _SAFE_SUFFIX = (
     ", safe for work, fully clothed, modest, non-sexual, "
     "no nudity, no cleavage, no lingerie, no bikini, "
     "no revealing clothes, no suggestive pose")
+
+# Words that describe the photograph, not its subject. Stock search engines
+# rank far better on the bare subject tokens (observed: the full prompt
+# returned US dollars / random office shots for an Indian-rupee scene).
+_STOCK_STOP = {
+    "a", "an", "the", "of", "in", "on", "at", "by", "with", "and", "or",
+    "beside", "next", "to", "for", "from", "into", "over", "under", "near",
+    "close-up", "closeup", "close", "shot", "view", "angle", "vertical",
+    "horizontal", "photo", "photograph", "photorealistic", "cinematic",
+    "realistic", "composition", "frame", "framing", "lighting", "light",
+    "warm", "soft", "natural", "clean", "bright", "daylight", "flowing",
+    "streaming", "overhead", "aerial", "top", "down", "focus", "background",
+    "blurred", "ultra", "detailed", "high", "quality", "4k", "8k", "style",
+    "safe", "work", "fully", "clothed", "modest", "non-sexual", "no",
+    "nudity", "cleavage", "lingerie", "bikini", "swimwear", "suggestive",
+    "pose", "text", "logo", "logos", "camera", "lens", "depth", "field",
+    "portrait", "stock", "editorial", "scene", "composition", "hd", "uhd",
+}
+
+
+def _stock_query(prompt: str, limit: int = 6) -> str:
+    """Subject keywords only, e.g. 'Indian rupee notes calculator'."""
+    text = str(prompt or "")
+    low = text.lower()
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*|\d+|₹", text)
+    kept: list[str] = []
+    for word in words:
+        if word == "₹" or word.isdigit():
+            continue
+        clean = word.strip("'-")
+        key = clean.lower()
+        if not key or key in _STOCK_STOP:
+            continue
+        kept.append(clean)
+    if ("₹" in text or re.search(r"\b(rupee|rupees|rs|inr)\b", low)):
+        if not any(k.lower().startswith("rupee") for k in kept):
+            kept = ["Indian", "rupee"] + kept
+    out = " ".join(kept[:limit]).strip()
+    return out or " ".join(text.split()[:limit])
 _NEGATIVE = (
     "nudity, nude, nsfw, sexualized, cleavage, lingerie, bikini, "
     "revealing clothes, bare chest, suggestive, erotic, gore, violence, "
@@ -198,7 +237,7 @@ async def _unsplash(prompt: str, dest: str) -> bool:
     if not key:
         return False
     try:
-        query = " ".join(prompt.split()[:8])
+        query = _stock_query(prompt)
         async with httpx.AsyncClient(timeout=30) as c:
             r = await c.get(f"{_UNSPLASH}/photos/random",
                             params={"query": query, "orientation": "portrait",
@@ -220,7 +259,7 @@ async def _pexels(prompt: str, dest: str) -> bool:
     if not key:
         return False
     try:
-        query = " ".join(prompt.split()[:8])
+        query = _stock_query(prompt)
         async with httpx.AsyncClient(timeout=30) as c:
             r = await c.get(_PEXELS, headers={"Authorization": key},
                             params={"query": query, "orientation": "portrait",
@@ -238,12 +277,19 @@ async def _pexels(prompt: str, dest: str) -> bool:
 
 
 async def _pollinations(prompt: str, dest: str) -> bool:
-    """Free, keyless AI image fallback (best-effort; no SLA)."""
+    """Free, keyless AI image fallback (opt-in only).
+
+    Observed Jan 2026: it ignores 'fully clothed' safety prompts, drifts to
+    revealing portraits of women for neutral scenes, and stamps a
+    pollinations.ai watermark even with nologo=true. Keep it OUT of the
+    default IMAGE_PROVIDERS until a moderated image key exists.
+    """
     try:
         url = f"{_POLLINATIONS}/{quote(prompt[:400], safe='')}"
         async with httpx.AsyncClient(timeout=120, follow_redirects=True) as c:
             for attempt in range(2):
                 r = await c.get(url, params={"width": 720, "height": 1280,
+                                             "model": "flux",
                                              "nologo": "true",
                                              "seed": random.randint(1, 10**6)})
                 ctype = r.headers.get("content-type", "")

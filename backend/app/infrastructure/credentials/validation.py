@@ -451,6 +451,18 @@ async def probe_nova(client: httpx.AsyncClient, key: str) -> ProbeResult:
     return _classify(response, _json_payload(response))
 
 
+async def probe_deepgram(client: httpx.AsyncClient,
+                         key: str) -> ProbeResult:
+    return await _simple_get(
+        client, "https://api.deepgram.com/v1/models", key,
+        header="Authorization", prefix="Token ")
+
+
+async def probe_mistral(client: httpx.AsyncClient, key: str) -> ProbeResult:
+    return await _simple_get(
+        client, "https://api.mistral.ai/v1/models", key)
+
+
 def _kling_token(key: str) -> str:
     """Build the HS256 JWT Kling expects from an ``AK:SK`` pair."""
     access_key, separator, secret_key = str(key or "").partition(":")
@@ -507,6 +519,8 @@ PROBES: dict[str, Callable[[httpx.AsyncClient, str],
     "nvidia": probe_nvidia,
     "nova": probe_nova,
     "kling": probe_kling,
+    "deepgram": probe_deepgram,
+    "mistral": probe_mistral,
 }
 
 
