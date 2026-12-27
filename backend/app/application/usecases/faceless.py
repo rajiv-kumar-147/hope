@@ -18,6 +18,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from app.application.usecases import series as series_uc
+from app.application.usecases.analytics import AnalyticsUseCase
 from app.application.usecases.publish import PublishUseCase
 from app.application.usecases.reel_angles import pick_angle, resolve_pillar
 from app.application.usecases.reel_ideas import ReelIdeaUseCase
@@ -30,6 +31,8 @@ from app.infrastructure.ai.image_gen import generate_images
 from app.infrastructure.ai.music_gen import generate_music
 from app.infrastructure.ai.script_writer import write_script
 from app.infrastructure.ai.tts import synthesize
+from app.infrastructure.credentials.runtime import (
+    refresh_credentials_for_generation)
 from app.infrastructure.db_models import Clip, MasterVideo, WorkflowJob
 from app.infrastructure.reels.ffmpeg_reel import assemble_reel
 from app.infrastructure.telegram.control_bot import ControlBot
@@ -217,6 +220,23 @@ class FacelessReelUseCase:
                 language = payload.get("language", "hi")
                 niche = payload.get("niche") or s.FACELESS_DEFAULT_NICHE
                 seeds = payload.get("seeds") or []
+                # Check the read-only pool database once per reel before any
+                # script, image or voice provider is selected. This does not
+                # call a model or spend provider credits. A database outage
+                # must not block direct environment keys or local fallbacks.
+                credential_refresh = {
+                    "enabled": False, "refreshed": False, "reason": ""}
+                try:
+                    credential_refresh = (
+                        await refresh_credentials_for_generation())
+                except Exception as exc:
+                    credential_refresh = {
+                        "enabled": True, "refreshed": False,
+                        "reason": type(exc).__name__}
+                job.result = {
+                    **self._progress(job, "credentials", 6),
+                    "credential_refresh": credential_refresh}
+                await db.commit()
                 angle = payload.get("angle")
                 if not isinstance(angle, dict) or not angle.get("text"):
                     angle = {
@@ -246,6 +266,19 @@ class FacelessReelUseCase:
                         job.payload = {**payload, "seeds": seeds}
                         payload = job.payload
                         await db.commit()
+                script_feedback = (payload.get("script_feedback")
+                                   or payload.get("feedback", ""))
+                try:
+                    learning = await AnalyticsUseCase().learning_brief(
+                        db, str(job.user_id), str(job.platform or ""),
+                        min_results=int(getattr(
+                            s, "FACELESS_LEARNING_MIN_RESULTS", 8)))
+                    if learning:
+                        script_feedback = (
+                            (str(script_feedback).strip() + "\n")
+                            if str(script_feedback).strip() else "") + learning
+                except Exception:
+                    pass
                 script = await run_with_db_keepalive(
                     db, self._script(
                         topic=payload.get("topic", ""), niche=niche,
@@ -253,14 +286,14 @@ class FacelessReelUseCase:
                         scenes=int(payload.get("scenes") or s.FACELESS_SCENES),
                         seconds=int(payload.get("seconds") or s.FACELESS_TARGET_SECONDS),
                         seeds=seeds,
-                        feedback=(payload.get("script_feedback")
-                                  or payload.get("feedback", "")),
+                        feedback=script_feedback,
                         settings=s, angle=angle or None, avoid=avoid))
                 job.result = {**self._progress(job, "images", 20), "script": script}
                 job.movie_title = (script.get("title") or job.movie_title)[:512]
                 await db.commit()
                 try:
                     await ideas.record(db, job, script, angle=angle)
+                    await ideas.record_evaluation(db, job, script)
                 except Exception:
                     pass
 
@@ -391,9 +424,15 @@ class FacelessReelUseCase:
                     description=(script.get("caption") or script.get("title")
                                  or job.movie_title)[:2000],
                     hashtags=",".join(script.get("hashtags") or []),
-                    score=75.0, status="draft")
+                    score=float(script.get("quality_score") or 0.0),
+                    status="draft")
                 db.add(clip)
                 await db.commit()
+                try:
+                    await ideas.record_evaluation(
+                        db, job, script, clip_id=clip.id)
+                except Exception:
+                    pass
 
                 part = 0
                 if job.series_key:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Awaitable, Callable
 
@@ -110,6 +111,36 @@ async def start_credentials() -> None:
 async def stop_credentials() -> None:
     if _pool is not None:
         await _pool.close()
+
+
+async def refresh_credentials_for_generation(*, timeout: float | None = None
+                                             ) -> dict:
+    """Check the pool DB immediately before an API-backed generation job.
+
+    This only reads the credential database. It does not call provider APIs or
+    spend model credits. A failed refresh keeps the previous cache and direct
+    environment-key fallbacks available.
+    """
+    s = get_settings()
+    pool = get_credential_pool()
+    if not bool(getattr(s, "CREDENTIALS_REFRESH_BEFORE_GENERATION", True)):
+        return {"enabled": pool.enabled, "refreshed": False,
+                "reason": "generation refresh disabled"}
+    if not pool.enabled:
+        return {"enabled": False, "refreshed": False,
+                "reason": "credential database not configured"}
+    wait = float(timeout if timeout is not None else getattr(
+        s, "CREDENTIALS_REFRESH_TIMEOUT_SECONDS", 15))
+    try:
+        await asyncio.wait_for(
+            pool.refresh(bypass_cache=True), timeout=max(1.0, wait))
+    except asyncio.TimeoutError:
+        return {"enabled": True, "refreshed": False, "reason": "timeout"}
+    status = pool.status()
+    error = str(status.get("last_error") or "")
+    return {"enabled": True, "refreshed": not bool(error),
+            "reason": error, "loaded": bool(status.get("loaded")),
+            "providers": dict(status.get("providers") or {})}
 
 
 def api_key(provider: str, fallback: str = "") -> str:

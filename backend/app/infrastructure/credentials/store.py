@@ -330,6 +330,7 @@ class CredentialPool:
         # fingerprint, not by raw key, so status() and logs stay secret-free.
         self._quarantined: dict[str, str] = {}
         self._loaded_at: datetime | None = None
+        self._last_refresh_attempt: datetime | None = None
         self._fingerprint: tuple | None = None
         self._last_error = ""
         self._table_used = ""
@@ -352,20 +353,31 @@ class CredentialPool:
             await self._engine.dispose()
             self._engine = None
 
-    async def refresh(self, force: bool = False) -> None:
+    async def refresh(self, force: bool = False, *,
+                      bypass_cache: bool = False) -> None:
+        """Refresh credentials from the read-only external database.
+
+        ``bypass_cache`` checks the database immediately but retains cheap
+        fingerprint change detection. ``force`` additionally forces a full
+        row reload. Generation should use ``bypass_cache``; administrative
+        recovery and startup may use ``force``.
+        """
         if not self.enabled:
             return
         now = _utcnow()
-        if (not force and self._loaded_at is not None
-                and (now - self._loaded_at).total_seconds()
+        if (not force and not bypass_cache
+                and self._last_refresh_attempt is not None
+                and (now - self._last_refresh_attempt).total_seconds()
                 < self._cache_seconds):
             return
         async with self._lock:
             now = _utcnow()
-            if (not force and self._loaded_at is not None
-                    and (now - self._loaded_at).total_seconds()
+            if (not force and not bypass_cache
+                    and self._last_refresh_attempt is not None
+                    and (now - self._last_refresh_attempt).total_seconds()
                     < self._cache_seconds):
                 return
+            self._last_refresh_attempt = now
             try:
                 if self._engine is None:
                     self._engine = create_async_engine(
@@ -815,6 +827,9 @@ class CredentialPool:
         return {
             "enabled": self.enabled,
             "loaded": bool(self._loaded_at),
+            "last_refresh_attempt": (
+                self._last_refresh_attempt.isoformat()
+                if self._last_refresh_attempt else ""),
             "table": self._table_used,
             "columns": dict(self._columns_used),
             "providers": counts,

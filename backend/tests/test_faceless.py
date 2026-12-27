@@ -77,10 +77,25 @@ async def _fake_script(**kwargs):
                "on_screen": f"Scene {i + 1}"} for i in range(n)]
     return {"title": "Test reel title", "hook": scenes[0]["narration"],
             "scenes": scenes, "caption": "Test caption. Follow for more.",
-            "hashtags": ["test", "facts"], "provider": "fake"}
+            "hashtags": ["test", "facts"], "provider": "fake",
+            "quality_score": 84.0, "hook_score": 78,
+            "rubric": {"hook": 8, "curiosity": 8, "pacing": 9,
+                       "specificity": 8, "payoff": 9, "accuracy": 9},
+            "candidate_rank": 1, "candidate_scores": [],
+            "prompt_version": "test-v1"}
 
 
-def test_faceless_pipeline_creates_approved_queue(env):
+def test_faceless_pipeline_creates_approved_queue(env, monkeypatch):
+    refreshes = {"n": 0}
+
+    async def fake_refresh():
+        refreshes["n"] += 1
+        return {"enabled": True, "refreshed": True, "providers": {"groq": 2}}
+
+    monkeypatch.setattr(
+        "app.application.usecases.faceless.refresh_credentials_for_generation",
+        fake_refresh)
+
     async def run():
         async with env["dbmod"].get_session_factory()() as db:
             uc = FacelessReelUseCase(
@@ -101,6 +116,15 @@ def test_faceless_pipeline_creates_approved_queue(env):
             clip = (await db.get(Clip, got["result"]["clip_id"]))
             assert clip is not None and clip.end > 0
             assert clip.title == "Test reel title"
+            assert clip.score == 84.0
+            from sqlalchemy import select
+            from app.infrastructure.db_models import ReelEvaluation
+            evaluation = (await db.execute(select(ReelEvaluation).where(
+                ReelEvaluation.clip_id == clip.id))).scalars().one()
+            assert evaluation.quality_score == 84.0
+            assert evaluation.prompt_version == "test-v1"
+            assert refreshes["n"] == 1
+            assert got["result"]["credential_refresh"]["refreshed"] is True
             approval = (await db.get(ClipApproval, clip.id))
             assert approval is not None and approval.state == "AWAITING_APPROVAL"
             assert approval.workflow_job_id == job_id

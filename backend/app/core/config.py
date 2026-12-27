@@ -151,6 +151,11 @@ class Settings(BaseSettings):
     # LLM call and the similarity gate rejects recycled hooks.
     FACELESS_IDEATION_ENABLED: bool = True
     FACELESS_IDEATION_CANDIDATES: int = 8
+    FACELESS_SCRIPT_CANDIDATES: int = 2
+    FACELESS_SCRIPT_DOCTOR_ENABLED: bool = True
+    FACELESS_SCRIPT_DOCTOR_TEMPERATURE: float = 0.2
+    FACELESS_PROMPT_VERSION: str = "script-doctor-v1"
+    FACELESS_LEARNING_MIN_RESULTS: int = 8
     FACELESS_RECENT_MEMORY: int = 30
     FACELESS_ANGLE_COOLDOWN_DAYS: int = 30
     FACELESS_REJECTED_ANGLE_DAYS: int = 45
@@ -287,6 +292,11 @@ class Settings(BaseSettings):
     CREDENTIALS_BALANCE_COLUMN: str = "Balance"
     CREDENTIALS_CACHE_SECONDS: int = 600
     CREDENTIALS_COOLDOWN_SECONDS: int = 300
+    # Reel generation bypasses the cache once before its first provider call.
+    # The pool performs a cheap DB fingerprint query and reloads rows only
+    # when membership changed, so newly-added premium keys are not skipped.
+    CREDENTIALS_REFRESH_BEFORE_GENERATION: bool = True
+    CREDENTIALS_REFRESH_TIMEOUT_SECONDS: int = 15
     # When every key fails, pull the pool once more (rate-limited) in case
     # fresh keys were added. Set seconds to 0 to allow unlimited retries.
     CREDENTIALS_REFRESH_ON_EXHAUSTION: bool = True
@@ -308,6 +318,10 @@ class Settings(BaseSettings):
     # local (never written back to the scanner DB). Invalid 401/403 keys are
     # quarantined in-process; 429/5xx failures get a short cooldown.
     CREDENTIALS_VALIDATION_ENABLED: bool = True
+    # Provider validation may make tiny inference calls (NVIDIA/Nova). Keep
+    # automatic probing off; real generation already proves whether a key
+    # works and rotates failures. Validation remains available on demand.
+    CREDENTIALS_VALIDATION_SCHEDULE_ENABLED: bool = False
     CREDENTIALS_VALIDATION_INTERVAL_MINUTES: int = 10
     CREDENTIALS_VALIDATION_BATCH_SIZE: int = 200
     CREDENTIALS_VALIDATION_CONCURRENCY: int = 6

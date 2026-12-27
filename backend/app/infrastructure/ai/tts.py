@@ -23,12 +23,27 @@ from app.core.config import get_settings
 from app.infrastructure.clippers.ffmpeg_clipper import get_ffmpeg_bin
 from app.infrastructure.credentials.runtime import (
     with_credential, with_credential_meta)
-from app.infrastructure.credentials.store import credential_tier_rank
+from app.infrastructure.credentials.store import (balance_value,
+                                                   credential_tier_rank)
 
 _ELEVEN = "https://api.elevenlabs.io/v1/text-to-speech"
 _SARVAM = "https://api.sarvam.ai/text-to-speech"
 _DEEPGRAM = "https://api.deepgram.com/v1/speak"
 _LANG = {"en": "en-IN", "hi": "hi-IN", "hinglish": "hi-IN"}
+
+
+class _TTSCredentialUnavailable(RuntimeError):
+    """Tell the credential pool to rotate after a key produced no audio."""
+
+    status_code = 402
+    retry_after = 6 * 3600
+
+
+async def _require_audio(awaitable) -> bool:
+    """Convert a provider's False result into a key-rotation signal."""
+    if await awaitable:
+        return True
+    raise _TTSCredentialUnavailable("credential produced no usable audio")
 
 
 def _csv(raw: str) -> list[str]:
@@ -266,20 +281,27 @@ async def synthesize(texts: list[str], out_dir: str, language: str = "en",
             try:
                 if name == "elevenlabs":
                     async def _one(key, cred):
+                        remaining = balance_value(getattr(cred, "balance", ""))
+                        if 0 <= remaining < len(text):
+                            raise _TTSCredentialUnavailable(
+                                "recorded character balance is too low")
                         voices, models = _eleven_plan(s, cred)
-                        return await _eleven(text, dest, key, voices, models)
+                        return await _require_audio(
+                            _eleven(text, dest, key, voices, models))
 
                     done = await with_credential_meta(
                         "elevenlabs", s.ELEVENLABS_API_KEY, _one)
                 elif name == "sarvam":
                     done = await with_credential(
                         "sarvam", s.SARVAM_API_KEY,
-                        lambda key: _sarvam(text, dest, key, speakers,
-                                            sarvam_models, language))
+                        lambda key: _require_audio(_sarvam(
+                            text, dest, key, speakers, sarvam_models,
+                            language)))
                 elif name == "deepgram":
                     done = await with_credential(
                         "deepgram", getattr(s, "DEEPGRAM_API_KEY", ""),
-                        lambda key: _deepgram(text, dest, key, deepgram_models))
+                        lambda key: _require_audio(
+                            _deepgram(text, dest, key, deepgram_models)))
             except Exception as exc:
                 # Never include the key or full URL in the job error.
                 last_error = f"{name}:{type(exc).__name__}"
