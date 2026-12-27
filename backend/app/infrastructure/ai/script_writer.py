@@ -537,7 +537,7 @@ async def _cohere(prompt: str, key: str, model: str, *,
     body = {"model": model, "temperature": temperature, "p": top_p,
             "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": prompt}]}
-    async with httpx.AsyncClient(timeout=60) as c:
+    async with httpx.AsyncClient(timeout=120) as c:
         r = await c.post(_COHERE_URL, headers={"Authorization": f"Bearer {key}"},
                          json=body)
         r.raise_for_status()
@@ -661,17 +661,31 @@ def _float_setting(settings, name: str, default: float) -> float:
 
 
 async def _run_chain(prompt: str, settings, *, temperature: float,
-                     max_tokens: int, json_mode: bool = True
-                     ) -> tuple[str, str, str]:
+                     max_tokens: int, json_mode: bool = True,
+                     validator=None) -> tuple[str, str, str]:
+    """Try each configured provider until one returns usable output.
+
+    ``validator`` (optional) parses the text and raises when the provider
+    returned malformed JSON or an unusable structure. A provider that
+    answers with junk is skipped so the next provider in the chain still
+    gets a turn instead of the caller falling straight to the template.
+    """
     last_err = ""
     for name in _providers(settings):
         try:
             text = await _call_provider(
                 name, prompt, settings, temperature=temperature,
                 max_tokens=max_tokens, json_mode=json_mode)
-            if text and text.strip():
-                return text, name, ""
-            last_err = f"{name}: empty response"
+            if not (text and text.strip()):
+                last_err = f"{name}: empty response"
+                continue
+            if validator is not None:
+                try:
+                    validator(text)
+                except Exception as exc:
+                    last_err = f"{name}: invalid response: {str(exc)[:180]}"
+                    continue
+            return text, name, ""
         except Exception as exc:
             last_err = f"{name}: {str(exc)[:220]}"
     return "", "", last_err
@@ -683,10 +697,15 @@ async def _ideate(topic: str, niche: str, language: str, angle: str,
     count = max(4, min(12, int(_float_setting(
         settings, "FACELESS_IDEATION_CANDIDATES", 8))))
     prompt = _ideation_prompt(topic, niche, language, angle, avoid, count)
+
+    def _check(text: str) -> None:
+        if not _normalize_candidates(_parse(text), language):
+            raise ValueError("no usable candidates")
+
     text, provider, err = await _run_chain(
         prompt, settings,
         temperature=_float_setting(settings, "FACELESS_IDEATION_TEMPERATURE", 0.85),
-        max_tokens=2400, json_mode=True)
+        max_tokens=2400, json_mode=True, validator=_check)
     if not text:
         return None, "", err
     try:
@@ -1330,19 +1349,27 @@ async def _grade_with_doctor(script: dict, topic: str, language: str,
     issues = lint_script(script, seconds, scenes, language, topic=topic)
     prompt = _doctor_prompt(script, topic, language, scenes, seconds, issues,
                             allow_rewrite=allow_rewrite)
+    required = {"hook", "curiosity", "pacing", "specificity", "payoff",
+                "accuracy"}
+
+    def _check(text: str) -> None:
+        data = _parse(text)
+        raw_rubric = data.get("rubric") if isinstance(data, dict) else None
+        if not isinstance(raw_rubric, dict) or not required.issubset(raw_rubric):
+            raise ValueError("doctor rubric missing")
+
     text, provider, err = await _run_chain(
         prompt, settings,
         temperature=_float_setting(
             settings, "FACELESS_SCRIPT_DOCTOR_TEMPERATURE", 0.2),
-        max_tokens=3200 if allow_rewrite else 900, json_mode=True)
+        max_tokens=3200 if allow_rewrite else 900, json_mode=True,
+        validator=_check)
     if not text:
         return {}, provider, err
     try:
         data = _parse(text)
     except Exception as exc:
         return {}, provider, f"{provider}: bad doctor JSON: {str(exc)[:160]}"
-    required = {"hook", "curiosity", "pacing", "specificity", "payoff",
-                "accuracy"}
     raw_rubric = data.get("rubric") if isinstance(data, dict) else None
     if not isinstance(raw_rubric, dict) or not required.issubset(raw_rubric):
         return {}, provider, f"{provider}: doctor rubric missing"
@@ -1467,10 +1494,14 @@ async def _write_one(topic: str = "", niche: str = "",
         prompt = _script_prompt(
             topic, niche or s.FACELESS_DEFAULT_NICHE, language, scenes,
             seconds, seeds, attempt_feedback, angle_text, candidate, avoid_list)
+
+        def _check(text: str) -> None:
+            _normalize(_parse(text), topic, niche, scenes, seconds)
+
         text, provider, err = await _run_chain(
             prompt, s,
             temperature=_float_setting(s, "FACELESS_SCRIPT_TEMPERATURE", 0.75),
-            max_tokens=2800, json_mode=True)
+            max_tokens=2800, json_mode=True, validator=_check)
         attempts += 1
         if not text:
             last_err = err or last_err

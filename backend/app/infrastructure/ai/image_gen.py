@@ -10,6 +10,7 @@ import base64
 import json
 import random
 import re
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -17,7 +18,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.infrastructure.credentials.runtime import (
-    api_key as pool_key, with_credential)
+    with_credential, with_credential_meta)
 
 _STABILITY_ULTRA = "https://api.stability.ai/v2beta/stable-image/generate/ultra"
 _STABILITY_CORE = "https://api.stability.ai/v2beta/stable-image/generate/core"
@@ -162,116 +163,235 @@ def _find_image_url(obj) -> str:
     return ""
 
 
-async def _leonardo(prompt: str, dest: str, negative: str = "") -> bool:
+class _ProviderError(RuntimeError):
+    """Provider failure carrying status + cooldown so the pool rotates keys."""
+
+    def __init__(self, message: str, *, status_code: int = 0,
+                 retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code or 0)
+        self.retry_after = retry_after
+
+
+_CREDIT_HINTS = (
+    "insufficient credit", "insufficient credits", "no available credits",
+    "not enough credit", "balance not enough", "not enough balance",
+    "not enough api tokens", "credit balance", "quota exceeded",
+)
+_CREDIT_COOLDOWN_SECONDS = 6 * 3600
+
+
+def _http_error(label: str, r: httpx.Response) -> _ProviderError:
+    text = r.text or ""
+    low = text.lower()
+    credit = any(hint in low for hint in _CREDIT_HINTS)
+    status = r.status_code
+    retry_after = None
+    if credit:
+        status = 402
+        retry_after = _CREDIT_COOLDOWN_SECONDS
+    return _ProviderError(f"{label} {r.status_code}: {text[:200]}",
+                          status_code=status, retry_after=retry_after)
+
+
+def _credit_error(label: str, detail: object) -> _ProviderError:
+    return _ProviderError(f"{label} 402 credit exhausted: {str(detail)[:200]}",
+                          status_code=402,
+                          retry_after=_CREDIT_COOLDOWN_SECONDS)
+
+
+async def _leonardo_with_key(prompt: str, dest: str, key: str,
+                             negative: str = "") -> bool:
     s = get_settings()
-    key = pool_key("leonardo", s.LEONARDO_API_KEY)
     if not key or not s.LEONARDO_MODEL_ID:
         return False
-    try:
-        headers = {"Authorization": f"Bearer {key}"}
-        body = {"prompt": prompt, "modelId": s.LEONARDO_MODEL_ID,
-                "width": 576, "height": 1024, "num_images": 1,
-                "guidance_scale": 3.5, "public": False}
-        if negative:
-            body["negative_prompt"] = negative
-        async with httpx.AsyncClient(timeout=180) as c:
-            r = await c.post(f"{_LEONARDO}/generations", headers=headers,
-                             json=body)
-            r.raise_for_status()
-            gid = (r.json().get("sdGenerationJob") or {}).get("generationId")
-            if not gid:
+    headers = {"Authorization": f"Bearer {key}"}
+    body = {"prompt": prompt, "modelId": s.LEONARDO_MODEL_ID,
+            "width": 576, "height": 1024, "num_images": 1,
+            "guidance_scale": 3.5, "public": False}
+    if negative:
+        body["negative_prompt"] = negative
+    async with httpx.AsyncClient(timeout=180) as c:
+        r = await c.post(f"{_LEONARDO}/generations", headers=headers,
+                         json=body)
+        if r.status_code in (401, 402, 403, 429) or r.status_code >= 500:
+            raise _http_error("leonardo", r)
+        if r.status_code >= 400:
+            if any(hint in (r.text or "").lower() for hint in _CREDIT_HINTS):
+                raise _http_error("leonardo", r)
+            return False
+        gid = (r.json().get("sdGenerationJob") or {}).get("generationId")
+        if not gid:
+            return False
+        for _ in range(40):
+            await asyncio.sleep(3)
+            g = await c.get(f"{_LEONARDO}/generations/{gid}", headers=headers)
+            if g.status_code in (401, 402, 403, 429) or g.status_code >= 500:
+                raise _http_error("leonardo", g)
+            if g.status_code >= 400:
+                continue
+            data = g.json().get("generations_by_pk") or {}
+            if data.get("status") == "COMPLETE":
+                imgs = data.get("generated_images") or []
+                url = (imgs[0] or {}).get("url") if imgs else ""
+                return await _download(url, dest) if url else False
+            if data.get("status") == "FAILED":
                 return False
-            for _ in range(40):
-                await asyncio.sleep(3)
-                g = await c.get(f"{_LEONARDO}/generations/{gid}", headers=headers)
-                g.raise_for_status()
-                body = (g.json().get("generations_by_pk") or {})
-                if body.get("status") == "COMPLETE":
-                    imgs = body.get("generated_images") or []
-                    url = (imgs[0] or {}).get("url") if imgs else ""
-                    return await _download(url, dest) if url else False
-                if body.get("status") == "FAILED":
-                    return False
-        return False
+    return False
+
+
+async def _leonardo(prompt: str, dest: str, negative: str = "") -> bool:
+    s = get_settings()
+    try:
+        return bool(await with_credential(
+            "leonardo", s.LEONARDO_API_KEY,
+            lambda key: _leonardo_with_key(prompt, dest, key, negative)))
     except Exception:
         return False
+
+
+def _piapi_point_balance(balance: str) -> int | None:
+    """PiAPI stores a per-wallet POINT amount in the Balance column.
+
+    Flux image tasks draw on POINT credits; keys with ``POINT: 0`` accept
+    the task and then sit in ``processing`` forever, so skip them up front.
+    Returns None when the column carries no POINT figure.
+    """
+    match = re.search(r"POINT:\s*([\d,]+)", str(balance or ""), re.I)
+    if not match:
+        return None
+    try:
+        return int(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+async def _piapi_with_key(prompt: str, dest: str, key: str,
+                          negative: str = "") -> bool:
+    s = get_settings()
+    model = getattr(s, "PIAPI_IMAGE_MODEL", "Qubico/flux1-schnell")
+    timeout = max(30, int(getattr(s, "PIAPI_IMAGE_TIMEOUT_SECONDS", 180)))
+    payload_input: dict = {"prompt": prompt[:1800], "width": 720,
+                           "height": 1280}
+    if negative:
+        payload_input["negative_prompt"] = negative[:800]
+    headers = {"x-api-key": key, "Content-Type": "application/json"}
+    body = {"model": model, "task_type": "txt2img", "input": payload_input}
+    deadline = time.monotonic() + timeout
+    async with httpx.AsyncClient(timeout=90) as c:
+        r = await c.post(f"{_PIAPI}/task", headers=headers, json=body)
+        if r.status_code in (401, 402, 403, 429) or r.status_code >= 500:
+            raise _http_error("piapi", r)
+        if r.status_code >= 400:
+            return False
+        payload = r.json() or {}
+        data = payload.get("data") or {}
+        status = str(data.get("status") or "").lower()
+        code = payload.get("code")
+        tid = str(data.get("task_id") or "")
+        if status in ("failed", "error") or (code not in (None, 200) and not tid):
+            detail = (data.get("error") or data.get("error_messages")
+                      or payload.get("message") or payload)
+            if any(hint in str(detail).lower() for hint in _CREDIT_HINTS):
+                raise _credit_error("piapi", detail)
+            raise _ProviderError(f"piapi task rejected: {str(detail)[:200]}",
+                                 status_code=503)
+        if not tid:
+            return False
+        while time.monotonic() < deadline:
+            await asyncio.sleep(3)
+            g = await c.get(f"{_PIAPI}/task/{tid}", headers=headers)
+            if g.status_code in (401, 402, 403, 429) or g.status_code >= 500:
+                raise _http_error("piapi", g)
+            if g.status_code >= 400:
+                continue
+            task = (g.json() or {}).get("data") or {}
+            st = str(task.get("status") or "").lower()
+            if st in ("completed", "success", "succeeded"):
+                url = _find_image_url(task.get("output") or task)
+                return await _download(url, dest) if url else False
+            if st in ("failed", "error", "cancelled"):
+                detail = (task.get("error") or task.get("error_messages")
+                          or task.get("output") or "")
+                if any(hint in str(detail).lower() for hint in _CREDIT_HINTS):
+                    raise _credit_error("piapi", detail)
+                return False
+        raise _ProviderError("piapi image task timed out", status_code=504)
 
 
 async def _piapi(prompt: str, dest: str, negative: str = "") -> bool:
     s = get_settings()
-    key = pool_key("piapi", s.PIAPI_API_KEY)
-    if not key:
-        return False
+
+    async def _one(key: str, cred) -> bool:
+        points = _piapi_point_balance(getattr(cred, "balance", ""))
+        if points is not None and points <= 0:
+            raise _ProviderError("piapi key has no POINT credits",
+                                 status_code=402,
+                                 retry_after=_CREDIT_COOLDOWN_SECONDS)
+        return await _piapi_with_key(prompt, dest, key, negative)
+
     try:
-        suffix = f" --ar 9:16 --v 6"
-        if negative:
-            suffix += f" --no {negative}"
-        headers = {"x-api-key": key}
-        async with httpx.AsyncClient(timeout=180) as c:
-            r = await c.post(f"{_PIAPI}/task", headers=headers, json={
-                "model": "midjourney", "task_type": "imagine",
-                "input": {"prompt": f"{prompt}{suffix}"}})
-            r.raise_for_status()
-            tid = (r.json().get("data") or {}).get("task_id")
-            if not tid:
-                return False
-            for _ in range(40):
-                await asyncio.sleep(3)
-                g = await c.get(f"{_PIAPI}/task/{tid}", headers=headers)
-                g.raise_for_status()
-                body = g.json().get("data") or {}
-                status = str(body.get("status") or "").lower()
-                if status in ("completed", "success", "succeeded"):
-                    url = _find_image_url(body.get("output") or body)
-                    return await _download(url, dest) if url else False
-                if status in ("failed", "error", "cancelled"):
-                    return False
-        return False
+        return bool(await with_credential_meta(
+            "piapi", s.PIAPI_API_KEY, _one))
     except Exception:
         return False
+
+
+async def _unsplash_with_key(prompt: str, dest: str, key: str) -> bool:
+    if not key:
+        return False
+    query = _stock_query(prompt)
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.get(f"{_UNSPLASH}/photos/random",
+                        params={"query": query, "orientation": "portrait",
+                                "content_filter": "high",
+                                "client_id": key})
+        if r.status_code in (401, 403, 429) or r.status_code >= 500:
+            raise _http_error("unsplash", r)
+        if r.status_code != 200:
+            return False
+        data = r.json()
+        url = ((data.get("urls") or {}).get("regular")
+               or (data.get("urls") or {}).get("full"))
+        return await _download(url, dest) if url else False
 
 
 async def _unsplash(prompt: str, dest: str) -> bool:
     s = get_settings()
-    key = pool_key("unsplash", s.UNSPLASH_ACCESS_KEY)
-    if not key:
-        return False
     try:
-        query = _stock_query(prompt)
-        async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.get(f"{_UNSPLASH}/photos/random",
-                            params={"query": query, "orientation": "portrait",
-                                    "content_filter": "high",
-                                    "client_id": key})
-            if r.status_code != 200:
-                return False
-            data = r.json()
-            url = ((data.get("urls") or {}).get("regular")
-                   or (data.get("urls") or {}).get("full"))
-            return await _download(url, dest) if url else False
+        return bool(await with_credential(
+            "unsplash", s.UNSPLASH_ACCESS_KEY,
+            lambda key: _unsplash_with_key(prompt, dest, key)))
     except Exception:
         return False
 
 
-async def _pexels(prompt: str, dest: str) -> bool:
-    s = get_settings()
-    key = pool_key("pexels", s.PEXELS_API_KEY)
+async def _pexels_with_key(prompt: str, dest: str, key: str) -> bool:
     if not key:
         return False
+    query = _stock_query(prompt)
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.get(_PEXELS, headers={"Authorization": key},
+                        params={"query": query, "orientation": "portrait",
+                                "per_page": 1})
+        if r.status_code in (401, 403, 429) or r.status_code >= 500:
+            raise _http_error("pexels", r)
+        if r.status_code != 200:
+            return False
+        photos = r.json().get("photos") or []
+        if not photos:
+            return False
+        src = photos[0].get("src") or {}
+        url = src.get("portrait") or src.get("large2x") or src.get("original")
+        return await _download(url, dest) if url else False
+
+
+async def _pexels(prompt: str, dest: str) -> bool:
+    s = get_settings()
     try:
-        query = _stock_query(prompt)
-        async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.get(_PEXELS, headers={"Authorization": key},
-                            params={"query": query, "orientation": "portrait",
-                                    "per_page": 1})
-            if r.status_code != 200:
-                return False
-            photos = r.json().get("photos") or []
-            if not photos:
-                return False
-            src = photos[0].get("src") or {}
-            url = src.get("portrait") or src.get("large2x") or src.get("original")
-            return await _download(url, dest) if url else False
+        return bool(await with_credential(
+            "pexels", s.PEXELS_API_KEY,
+            lambda key: _pexels_with_key(prompt, dest, key)))
     except Exception:
         return False
 

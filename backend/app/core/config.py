@@ -171,7 +171,7 @@ class Settings(BaseSettings):
     FACELESS_FPS: int = 30
     FACELESS_CAPTION_FONT: str = "DejaVu Sans"
     FACELESS_HINDI_CAPTION_FONT: str = "Nirmala UI"
-    SCRIPT_PROVIDERS: str = "nova,nvidia,groq,cohere,gemini,mistral,upstage"
+    SCRIPT_PROVIDERS: str = "nova,upstage,groq,cohere,nvidia,mistral,gemini"
     # Only stock + colour card are safe out of the box: stability image
     # endpoints are retired (410), leonardo keys are out of tokens, piapi
     # returns 500 and replicate has no credit. pollinations is opt-in only
@@ -196,13 +196,14 @@ class Settings(BaseSettings):
     NOVA_API_KEY: str = ""
     COHERE_API_KEY: str = ""
     CEREBRAS_API_KEY: str = ""
-    # NVIDIA NIM (OpenAI-compatible). Only nano-omni answered a full script
-    # prompt on the free NIM keys; qwen is fast on short chats but stalls on
-    # long prompts; super-vl needs a bigger reasoning budget. The adapter
-    # triples max_tokens and falls through the chain.
-    NVIDIA_SCRIPT_MODEL: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    # NVIDIA NIM (OpenAI-compatible). qwen answered a full script prompt on
+    # every probed key (70-85s, clean JSON, zero lint); nano-omni is slower
+    # and sometimes returns empty content while still in reasoning. The
+    # adapter triples max_tokens and falls through the chain.
+    NVIDIA_SCRIPT_MODEL: str = "qwen/qwen4-35b-a3b"
     NVIDIA_SCRIPT_MODEL_FALLBACKS: str = (
-        "qwen/qwen4-35b-a3b,nvidia/nemotron-3.5-super-vl-120b-a12b")
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning,"
+        "nvidia/nemotron-3.5-super-vl-120b-a12b")
     # Amazon Nova (api.nova.amazon.com). No response_format support; JSON is
     # requested in the prompt and cleaned. lite is fast/default, pro falls back.
     NOVA_SCRIPT_MODEL: str = "nova-2-lite-v1"
@@ -220,6 +221,11 @@ class Settings(BaseSettings):
     LEONARDO_API_KEY: str = ""
     LEONARDO_MODEL_ID: str = ""  # required for Leonardo; blank = skip
     PIAPI_API_KEY: str = ""
+    # PiAPI image generation uses Flux through the unified /task endpoint.
+    # (Midjourney on PiAPI is unreliable: PPU accounts return 500 or freeze
+    # their MJ credits; Flux1-schnell completes in ~30s on the same keys.)
+    PIAPI_IMAGE_MODEL: str = "Qubico/flux1-schnell"
+    PIAPI_IMAGE_TIMEOUT_SECONDS: int = 180
     KLING_API_KEY: str = ""  # AK:SK pair for the direct Kling API
     UNSPLASH_ACCESS_KEY: str = ""
     REPLICATE_API_TOKEN: str = ""

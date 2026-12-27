@@ -463,6 +463,29 @@ def test_invalid_llm_draft_never_wins_after_retry_budget(monkeypatch):
     assert "arithmetic does not add up" in prompts[1]
 
 
+def test_run_chain_skips_provider_with_invalid_json(monkeypatch):
+    calls: list[str] = []
+    replies = {"groq": "this is not json", "cohere": '{"ok": true}'}
+
+    async def fake_call(name, prompt, s, **kw):
+        calls.append(name)
+        return replies[name]
+
+    settings = SimpleNamespace(SCRIPT_PROVIDERS="groq,cohere")
+    monkeypatch.setattr(sw, "_call_provider", fake_call)
+
+    def validate(text):
+        sw._parse(text)
+
+    text, provider, err = asyncio.run(sw._run_chain(
+        "prompt", settings, temperature=0.2, max_tokens=100,
+        validator=validate))
+    assert provider == "cohere"
+    assert text == '{"ok": true}'
+    assert err == ""
+    assert calls == ["groq", "cohere"]
+
+
 def test_agent_chat_falls_through_providers(monkeypatch):
     settings = SimpleNamespace(
         SCRIPT_PROVIDERS="nvidia,nova,groq",
