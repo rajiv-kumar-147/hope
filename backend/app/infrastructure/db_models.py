@@ -145,6 +145,61 @@ class Analytics(Base):
     note: Mapped[str] = mapped_column(String(256), default="")
     fetched_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
+
+class FacebookPageSnapshot(Base):
+    """Latest Page-level Insights and aggregate counts from Graph API.
+
+    One row per sync so the dashboard can show when evidence was collected.
+    Additive table created by create_all; no existing table is altered.
+    """
+
+    __tablename__ = "facebook_page_snapshots"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    page_id: Mapped[str] = mapped_column(String(64), index=True)
+    page_name: Mapped[str] = mapped_column(String(256), default="")
+    followers: Mapped[int] = mapped_column(Integer, default=0)
+    fans: Mapped[int] = mapped_column(Integer, default=0)
+    page_link: Mapped[str] = mapped_column(Text, default="")
+    picture_url: Mapped[str] = mapped_column(Text, default="")
+    video_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_video_views: Mapped[int] = mapped_column(Integer, default=0)
+    period_days: Mapped[int] = mapped_column(Integer, default=7)
+    period_views: Mapped[int] = mapped_column(Integer, default=0)
+    period_video_views: Mapped[int] = mapped_column(Integer, default=0)
+    period_page_views: Mapped[int] = mapped_column(Integer, default=0)
+    period_engagements: Mapped[int] = mapped_column(Integer, default=0)
+    period_new_follows: Mapped[int] = mapped_column(Integer, default=0)
+    daily_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    note: Mapped[str] = mapped_column(String(256), default="")
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+class FacebookVideoInsight(Base):
+    """Current per-video Facebook counters used by the dashboard leaderboard."""
+
+    __tablename__ = "facebook_video_insights"
+    __table_args__ = (
+        UniqueConstraint("page_id", "video_id", name="uq_fb_page_video"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uid)
+    page_id: Mapped[str] = mapped_column(String(64), index=True)
+    video_id: Mapped[str] = mapped_column(String(128), index=True)
+    title: Mapped[str] = mapped_column(String(512), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    permalink_url: Mapped[str] = mapped_column(Text, default="")
+    created_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    length_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    views: Mapped[int] = mapped_column(Integer, default=0)
+    likes: Mapped[int] = mapped_column(Integer, default=0)
+    comments: Mapped[int] = mapped_column(Integer, default=0)
+    shares: Mapped[int] = mapped_column(Integer, default=0)
+    play_count: Mapped[int] = mapped_column(Integer, default=0)
+    avg_watch_ms: Mapped[int] = mapped_column(Integer, default=0)
+    view_time_ms: Mapped[int] = mapped_column(Integer, default=0)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
 # ---------------------------------------------------------------------------
 # Approval workflow tables (additive; created by create_all on first start).
 # These are the source of truth for the Telegram / web approval state machine.
