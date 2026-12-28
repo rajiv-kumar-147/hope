@@ -268,7 +268,8 @@ static help without entering the mode.
 | `/ai make a movie clip of Interstellar 10-15 min` | Plans 3 full parts of 600–900s each, upload + one reel per part | 0 |
 | `/ai reel discipline` | Plans a Hindi AI reel | 0 for routing |
 | `/ai make a reel about discipline` | Plans a Hindi AI reel | 0 for routing |
-| `/ai continue` | Plans the next clip from the latest saved sequence | 0 |
+| `/ai continue` | Plans the next full part from the latest saved sequence (default 1) | 0 |
+| `/ai continue 3` | Plans the next 3 full parts (1–10; also `continue 3 parts`) | 0 |
 | `/ai requests` | Shows unsupported requests saved for the advanced version | 0 |
 | `/ai status`, `/ai jobs`, `/ai settings` | Runs the matching command | 0 |
 | `/ai <other question>` | One small Groq answer | Up to 160 |
@@ -304,6 +305,8 @@ accept up to 900.
 - The pipeline resumes from the saved `next_start`, not from the beginning.
 - `/status` shows the saved position and percent when a sequence exists.
 - `/ai continue` (or `continue the movie`) queues the next full part + reel.
+- `/ai continue <N>` (1–10, default 1) queues the next N full parts and one
+  reel per part; the count is shown in the confirmation plan.
 - A finished sequence reports that the movie is complete.
 - Per-part progress is stored in `movie_parts`: long upload status/URL and reel
   status/URL survive restarts. `/status` reports `full parts uploaded`,

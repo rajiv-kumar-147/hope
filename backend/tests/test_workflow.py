@@ -236,6 +236,17 @@ def test_ai_intent_parser_reel_movie_and_continue():
 
     cont = parse_ai_intent("continue the movie")
     assert cont["kind"] == "continue"
+    assert cont["count"] == 0  # unspecified -> 1 default
+
+    # `/ai continue <N>` must carry N through to the plan/job.
+    assert parse_ai_intent("continue 3")["count"] == 3
+    assert parse_ai_intent("continue 99")["count"] == 10
+    assert parse_ai_intent("continue 0")["count"] == 1
+    assert parse_ai_intent("next 2 parts")["count"] == 2
+    nex = parse_ai_intent("next part of Dhamaal 4")
+    assert nex["kind"] == "continue"
+    assert nex["query"] == "Dhamaal 4"
+    assert nex["count"] == 0
 
     assert parse_ai_intent("cancel")["kind"] == "cancel"
     assert parse_ai_intent("no")["kind"] == "deny"
@@ -548,6 +559,50 @@ def test_faceless_reject_rebuild_uses_feedback(db_env):
             assert calls
             assert calls[0][1]["feedback"] == "too slow"
             assert calls[0][0][3] == "discipline"
+
+    asyncio.run(run())
+
+
+def test_ai_continue_honours_requested_part_count(db_env):
+    from app.application.usecases.telegram_control import TelegramControlService
+    from app.core.config import get_settings
+
+    async def run():
+        bot = _FakeBot()
+        svc = TelegramControlService(
+            bot, settings=get_settings(), storage=_FakeUc(),
+            friend_uc=_FakeUc(), clips_uc=_FakeUc(),
+            packaging_uc=_FakeUc(), publish_uc=_FakeUc())
+        spawned = []
+
+        def fake_spawn(coro):
+            spawned.append(coro)
+            coro.close()
+
+        svc._spawn = fake_spawn
+        wf = WorkflowUseCase()
+        async with db_env.get_session_factory()() as db:
+            await series_uc.get_or_create_sequence(
+                db, user_id="111", series_key="interstellar",
+                movie_title="Interstellar", source_id="src-1",
+                duration=6000, clip_len=750)
+            await svc._on_text(db, 111, 111, "/ai continue 3")
+            st = await svc._state(db, 111)
+            plan = st.data["ai_pending"]
+            assert plan["kind"] == "movie_continue"
+            assert plan["count"] == 3
+            assert any("3 full parts" in text for _, text in bot.sent)
+            await svc._on_text(db, 111, 111, "yes")
+            rows = await wf.list_jobs(db, "111", 1)
+            assert rows and rows[0].state == "QUEUED"
+            assert rows[0].payload["settings"]["clips"] == 3
+            assert len(spawned) == 1
+
+            # No number -> default 1.
+            await svc._on_text(db, 111, 111, "/ai continue")
+            st = await svc._state(db, 111)
+            assert st.data["ai_pending"]["count"] == 1
+            assert any("1 full part" in text for _, text in bot.sent)
 
     asyncio.run(run())
 

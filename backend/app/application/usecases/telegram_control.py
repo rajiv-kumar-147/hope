@@ -11,6 +11,7 @@ Security model:
 import asyncio
 import html
 import re
+import sys
 import uuid
 from datetime import datetime, timedelta
 
@@ -95,6 +96,8 @@ upload each part, then make one short reel per part with its full-video link.
 Progress is saved so you can continue the movie later.
 
 Direct shortcuts also work:
+/ai continue — next full part (default 1)
+/ai continue 3 — next 3 full parts (1-10, same as "continue 3 parts")
 /ai trending — top movies from TMDB
 /ai start Interstellar — search a movie clip
 /ai reel discipline — plan a Hindi AI reel
@@ -198,7 +201,20 @@ class TelegramControlService:
         """Run a background coroutine and keep a strong reference to it."""
         task = asyncio.create_task(coro)
         self._background.add(task)
-        task.add_done_callback(self._background.discard)
+
+        def _done(finished: asyncio.Task) -> None:
+            self._background.discard(finished)
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None:
+                # Never let a background failure vanish silently; otherwise
+                # the queued workflow job stays QUEUED forever.
+                print(f"telegram background task failed: "
+                      f"{type(exc).__name__}: {str(exc)[:300]}",
+                      file=sys.stderr, flush=True)
+
+        task.add_done_callback(_done)
         return task
 
     # ------------------------------------------------------------------ auth
@@ -434,6 +450,17 @@ class TelegramControlService:
             if job is None:
                 await self._bot.send_message(chat_id, "No failed job to retry.")
                 return
+            if (job.payload or {}).get("kind") == "faceless":
+                await self._workflow.set_state(
+                    db, job, "QUEUED", reason="manual retry", error="")
+                from app.application.usecases.faceless import FacelessReelUseCase
+
+                uc = FacelessReelUseCase(storage=self._storage,
+                                         settings=self._settings)
+                self._spawn(uc.run(job.id))
+                await self._bot.send_message(
+                    chat_id, f"Retrying <code>{job.id}</code>…")
+                return
             settings = (job.payload or {}).get("settings") or {}
             movie_parts = await self._movie_parts.for_job(db, job.id)
             is_movie = (bool(settings.get("movie_reels"))
@@ -451,8 +478,8 @@ class TelegramControlService:
                 return
             await self._workflow.set_state(db, job, "QUEUED", reason="manual retry",
                                            error="")
-            await self._bot.send_message(chat_id, f"Retrying <code>{job.id}</code>…")
             self._spawn(self._run_pipeline(job.id))
+            await self._bot.send_message(chat_id, f"Retrying <code>{job.id}</code>…")
             return
         if cmd == "/settings":
             s = self._user_settings(st)
@@ -874,15 +901,21 @@ class TelegramControlService:
                          "is already finished. Start a new series key or movie.")
             return
         info = series_uc.sequence_info(seq)
+        count = max(1, min(10, int(intent.get("count") or 1)))
         plan = {"kind": "movie_continue", "sequence_id": seq.id,
-                "series_key": seq.series_key}
+                "series_key": seq.series_key, "count": count}
+        next_line = (
+            "Next: 1 full part (10-15 min), uploaded, then 1 reel"
+            if count == 1 else
+            f"Next: {count} full parts (10-15 min each), uploaded, then {count} reels"
+        )
         lines = [
             "<b>Confirm continue plan</b>",
             f"Movie: <b>{html.escape(seq.movie_title or seq.series_key)}</b>",
             f"Saved position: {info['next_start']:.0f}s / {info['duration']:.0f}s "
             f"({info['percent']}%)",
             f"Parts done: {info['clips_done']}",
-            "Next: 1 full part (10-15 min), uploaded, then 1 reel",
+            next_line,
             "",
             "Continue from the saved position?",
         ]
@@ -946,13 +979,14 @@ class TelegramControlService:
                                overrides=plan.get("overrides"))
             return
         if kind == "movie_continue":
-            await self._continue_sequence(db, st, uid, chat_id,
-                                          plan.get("sequence_id", ""))
+            await self._continue_sequence(
+                db, st, uid, chat_id, plan.get("sequence_id", ""),
+                count=int(plan.get("count") or 1))
             return
         await self._bot.send_message(chat_id, "That plan expired. Ask again.")
 
     async def _continue_sequence(self, db, st, uid: int, chat_id,
-                                 sequence_id: str) -> None:
+                                 sequence_id: str, count: int = 1) -> None:
         seq = await series_uc.get_sequence(db, sequence_id)
         if seq is None or seq.user_id != str(uid):
             await self._bot.send_message(chat_id, "That saved sequence expired.")
@@ -964,10 +998,11 @@ class TelegramControlService:
                 seq.duration and seq.next_start >= seq.duration - 1):
             await self._bot.send_message(chat_id, "This movie is already finished.")
             return
+        count = max(1, min(10, int(count or 1)))
         s = self._movie_settings(st)
         clip_len = max(3, min(900, int(seq.clip_len or 750)))
         full_url = seq.full_url or s["fullurl"]
-        settings = {**s, "clips": 1, "min": clip_len, "max": clip_len,
+        settings = {**s, "clips": count, "min": clip_len, "max": clip_len,
                     "strategy": "sequential", "sequence_mode": True,
                     "fullurl": full_url}
         wf = await self._workflow.create_job(
@@ -982,10 +1017,13 @@ class TelegramControlService:
         await self._set_state(db, st, "processing",
                               {**(st.data or {}), "workflow_job_id": wf.id,
                                "chat_id": chat_id})
+        # Start the worker before messaging: a Telegram send failure must not
+        # strand the job in QUEUED.
+        self._spawn(self._run_pipeline(wf.id))
         await self._bot.send_message(
             chat_id, f"Continuing <b>{html.escape(seq.movie_title or seq.series_key)}</b> "
-                     f"from {seq.next_start:.0f}s.\nQueued <code>{wf.id}</code>.")
-        self._spawn(self._run_pipeline(wf.id))
+                     f"from {seq.next_start:.0f}s ({count} full part(s)).\n"
+                     f"Queued <code>{wf.id}</code>.")
 
     async def _ai_unsupported(self, db, st, uid: int, chat_id, text: str) -> None:
         data = dict(st.data or {})
@@ -1282,9 +1320,9 @@ class TelegramControlService:
                                       "workflow_job_id": wf.id}}
         next_data.pop("search_overrides", None)
         await self._set_state(db, st, "processing", next_data)
+        self._spawn(self._run_pipeline(wf.id))
         await self._bot.send_message(
             chat_id, f"Queued <code>{wf.id}</code>.\nDownloading and clipping now…")
-        self._spawn(self._run_pipeline(wf.id))
 
     # --------------------------------------------------------------- pipeline
     async def _wf_heartbeat(self, job_id: str, stop: asyncio.Event) -> None:

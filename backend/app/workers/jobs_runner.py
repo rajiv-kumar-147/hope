@@ -76,8 +76,26 @@ async def resume_stale_jobs() -> str:
                 db.add(StateTransition(entity_type="job", entity_id=j.id,
                                        from_state=old, to_state="FAILED",
                                        reason="stale worker recovery"))
+            # A QUEUED workflow job is started immediately by the Telegram
+            # worker. If it is still QUEUED after the grace period, the
+            # background task never ran (for example a send error or a
+            # swallowed exception); surface it so /retry can restart it.
+            queued = (await db.execute(
+                select(WorkflowJob).where(
+                    WorkflowJob.state == "QUEUED",
+                    WorkflowJob.updated_at < cutoff)
+            )).scalars().all()
+            for j in queued:
+                old = j.state
+                j.state = "FAILED"
+                j.error = "queued job never started; use /retry to resume"
+                j.updated_at = datetime.utcnow()
+                db.add(StateTransition(entity_type="job", entity_id=j.id,
+                                       from_state=old, to_state="FAILED",
+                                       reason="stale queued job recovery"))
             await db.commit()
-            return f"resumed {len(rows)}, workflows_failed {len(wf)}"
+            return (f"resumed {len(rows)}, workflows_failed {len(wf)}, "
+                    f"queued_failed {len(queued)}")
     except Exception as exc:
         return f"stale_error={str(exc)[:200]}"
 

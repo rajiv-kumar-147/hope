@@ -29,7 +29,7 @@ _SYSTEM = """You are the intent router for Hope, a movie-to-reels assistant.
 Return STRICT JSON only. Choose exactly one action:
 - "reel": create an AI faceless short video/reel (topic, language, seconds)
 - "movie": search a movie/series and cut a clip (query, min_len, max_len, count in seconds)
-- "continue": continue the last saved movie sequence (query optional)
+- "continue": continue the last saved movie sequence (query optional, count optional 1-10 parts)
 - "trending": show trending movies
 - "status": show current job/sequence progress
 - "jobs": list recent jobs
@@ -99,6 +99,7 @@ def normalize_plan(data: dict) -> dict | None:
         return {"kind": action, "via": "planner"}
     if action == "continue":
         return {"kind": "continue", "query": _clean(data.get("query"))[:120],
+                "count": _clamp(data.get("count"), 1, 10, 0),
                 "via": "planner"}
     if action == "movie":
         min_len = _clamp(data.get("min_len"), 3, 900, 0)

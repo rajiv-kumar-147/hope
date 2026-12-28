@@ -150,3 +150,51 @@ def test_stale_sweep_does_not_requeue_inline_clip_jobs(tmp_path, monkeypatch):
         cfg.get_settings.cache_clear()
         dbmod._engine = None
         dbmod._SessionFactory = None
+
+
+def test_stale_sweep_fails_abandoned_queued_workflow_jobs(tmp_path, monkeypatch):
+    """A QUEUED workflow job that never started must not stay stuck forever."""
+    db_file = (tmp_path / "hope_wf_stale.db").resolve()
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("SKIP_SCHEDULER", "True")
+    monkeypatch.setenv("TELEGRAM_ADMIN_IDS", "111")
+    from app.core import config as cfg
+    from app.core import db as dbmod
+    from app.infrastructure.db_models import WorkflowJob
+    from app.workers.jobs_runner import resume_stale_jobs
+
+    cfg.get_settings.cache_clear()
+    dbmod._engine = None
+    dbmod._SessionFactory = None
+    asyncio.run(dbmod.init_db())
+
+    async def seed():
+        async with dbmod.get_session_factory()() as db:
+            old = datetime.utcnow() - timedelta(minutes=30)
+            db.add_all([
+                WorkflowJob(id="stale-queued", user_id="111", state="QUEUED",
+                            created_at=old, updated_at=old),
+                WorkflowJob(id="fresh-queued", user_id="111", state="QUEUED",
+                            created_at=datetime.utcnow(),
+                            updated_at=datetime.utcnow()),
+            ])
+            await db.commit()
+
+    asyncio.run(seed())
+    asyncio.run(resume_stale_jobs())
+    try:
+        async def check():
+            from sqlalchemy import select
+
+            async with dbmod.get_session_factory()() as db:
+                rows = (await db.execute(select(WorkflowJob))).scalars().all()
+                by_id = {r.id: r for r in rows}
+                assert by_id["stale-queued"].state == "FAILED"
+                assert "retry" in by_id["stale-queued"].error.lower()
+                assert by_id["fresh-queued"].state == "QUEUED"
+
+        asyncio.run(check())
+    finally:
+        cfg.get_settings.cache_clear()
+        dbmod._engine = None
+        dbmod._SessionFactory = None

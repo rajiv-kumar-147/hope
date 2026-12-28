@@ -15,6 +15,11 @@ _ONE_DURATION_RE = re.compile(
     r"\b(\d+)\s*(?:min|mins|minute|minutes|m)\b", re.I
 )
 _COUNT_RE = re.compile(r"\b(\d+)\s*(?:clips?|parts?|videos?)\b", re.I)
+_CONTINUE_COUNT_RE = re.compile(
+    r"^\s*(?:(?:/ai|ai)\s+)?(?:continue|resume|next(?:\s+part)?|aage)"
+    r"(?:\s+(?:the\s+)?movie)?\s+(\d+)\s*$",
+    re.I,
+)
 _YES = {"yes", "y", "ok", "okay", "confirm", "start", "do it", "go ahead",
         "haan", "ha", "हाँ", "हां", "karo", "chalo"}
 _NO = {"no", "n", "stop", "not now", "nahi", "नहीं", "रुको"}
@@ -56,6 +61,22 @@ def _parse_count(text: str) -> int:
     for word, n in words.items():
         if re.search(rf"\b{word}\s+(?:clips?|parts?)\b", text or "", re.I):
             return n
+    return 0
+
+
+def _parse_continue_count(text: str) -> int:
+    """Parse `/ai continue <N>` (or "next N parts") safely.
+
+    A bare number is only treated as a count when the whole request is a
+    continue command plus that number, so titles like "Dhamaal 4" are not
+    mistaken for a count.
+    """
+    count = _parse_count(text)
+    if count:
+        return count
+    match = _CONTINUE_COUNT_RE.match(text or "")
+    if match:
+        return max(1, min(10, int(match.group(1))))
     return 0
 
 
@@ -133,13 +154,15 @@ def parse_ai_intent(text: str) -> dict:
     if re.search(r"\btrending\b", low) or "what should i post" in low:
         return {"kind": "trending"}
 
-    wants_continue = bool(re.search(r"\b(?:continue|resume|next part|aage)\b", low))
+    wants_continue = bool(re.search(
+        r"\b(?:continue|resume|next(?:\s+\d+)?\s+parts?|aage)\b", low))
     wants_movie = bool(re.search(r"\b(?:movie|film)\b", low))
     wants_clip = bool(re.search(r"\bclip\b", low))
     wants_reel = bool(re.search(r"\b(?:reel|motivat|motivational)\b", low))
 
     if wants_continue and not re.search(r"\b(?:make|create|generate|start)\b", low):
-        return {"kind": "continue", "query": _extract_movie(raw)}
+        return {"kind": "continue", "query": _extract_movie(raw),
+                "count": _parse_continue_count(raw)}
 
     if wants_movie or (wants_clip and not wants_reel):
         duration = _parse_duration(low)

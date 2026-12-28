@@ -34,3 +34,8 @@ def test_planner_reel_chat_and_continue_shapes():
 
     cont = normalize_plan({"action": "resume", "query": "Dune"})
     assert cont["kind"] == "continue" and cont["query"] == "Dune"
+    assert cont["count"] == 0
+
+    cont3 = normalize_plan({"action": "continue", "count": 3})
+    assert cont3["kind"] == "continue" and cont3["count"] == 3
+    assert normalize_plan({"action": "continue", "count": 99})["count"] == 10
