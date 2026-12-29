@@ -12,8 +12,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.v1 import (analytics, approvals, clips, faceless, ops, packaging,
-                        prompts, publish, series, sources, telegram, trending,
-                        videos)
+                        prompts, publish, series, sources, storage, telegram,
+                        trending, videos)
 from app.core.config import PROJECT_ROOT, get_settings
 from app.core.db import init_db
 from app.core.storage import build_storage
@@ -86,6 +86,7 @@ def create_app() -> FastAPI:
     app.include_router(approvals.router, prefix="/api")
     app.include_router(series.router, prefix="/api")
     app.include_router(faceless.router, prefix="/api")
+    app.include_router(storage.router, prefix="/api")
     app.include_router(ops.router, prefix="/api")
 
     @app.get("/healthz", tags=["ops"])

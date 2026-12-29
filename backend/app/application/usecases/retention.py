@@ -228,7 +228,8 @@ class RetentionUseCase:
     async def _referenced_urls(self, db) -> set[str]:
         refs: set[str] = set()
         for col in (Source.video_url, Source.thumbnail,
-                    MasterVideo.s3_url, Clip.s3_url, Clip.thumb):
+                    MasterVideo.s3_url, Clip.s3_url, Clip.thumb,
+                    MoviePart.long_url, MoviePart.reel_url):
             values = (await db.execute(
                 select(col).where(col.is_not(None), col != ""))).scalars()
             refs.update(str(v) for v in values if v)

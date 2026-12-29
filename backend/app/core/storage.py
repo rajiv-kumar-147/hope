@@ -120,6 +120,27 @@ class Storage:
             prefixes.append(self._public + "/")
         return prefixes
 
+    async def size_of(self, url: str) -> int:
+        """Bytes for one owned object (local stat or R2 HEAD)."""
+        path = self.local_path(url)
+        if path is not None:
+            try:
+                return path.stat().st_size if path.is_file() else 0
+            except OSError:
+                return 0
+        url = str(url or "").strip()
+        if self.backend == "r2" and self._public and url.startswith(
+                self._public + "/"):
+            key = url[len(self._public) + 1:]
+            try:
+                client = self._client()
+                head = await anyio.to_thread.run_sync(
+                    lambda: client.head_object(Bucket=self._bucket, Key=key))
+                return int(head.get("ContentLength") or 0)
+            except Exception:
+                return 0
+        return 0
+
     async def delete_url(self, url: str) -> bool:
         """Delete a stored object by its public URL. Returns True if removed.
 

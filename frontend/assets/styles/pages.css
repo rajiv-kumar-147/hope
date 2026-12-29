@@ -42,6 +42,28 @@
 .bar-track { height: 18px; background: var(--surface-3); }
 .bar-track span { display: block; height: 100%; background: #397da8; }
 .raw-output { margin-top: 14px; }
+.storage-cats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.storage-cat { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--surface-2); color: var(--text); text-align: left; cursor: pointer; }
+.storage-cat:hover { border-color: #50637a; background: var(--surface-3); }
+.storage-cat[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 2px 0 var(--accent); background: var(--accent-surface); }
+.storage-cat-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.storage-cat-head span { font-variant-numeric: tabular-nums; font-weight: 650; white-space: nowrap; }
+.storage-toolbar { border-bottom: 1px solid var(--line-soft); }
+.storage-toolbar .field { flex: 1 1 170px; }
+.storage-bulk { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid var(--line-soft); }
+.storage-bulk .inline-check { display: inline-flex; align-items: center; gap: 7px; margin-right: auto; color: var(--text); }
+.storage-table td { vertical-align: top; }
+.storage-table td:first-child { width: 34px; }
+.storage-table .status { margin-top: 6px; }
+.storage-blocked { display: block; margin-top: 5px; color: var(--warning); }
+.storage-row-blocked { background: rgb(230 184 92 / .04); }
+.storage-more { padding-top: 12px; text-align: center; border-top: 1px solid var(--line-soft); }
+.storage-more .button[hidden] { display: none; }
+.storage-cleanup-actions { display: grid; gap: 12px; }
+.storage-cleanup-actions .field { max-width: 260px; }
+@media (max-width: 800px) {
+  .storage-cats { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+}
 @media (max-width: 1100px) {
   .split-workbench, .approval-workbench { grid-template-columns: 1fr; }
   .detail-panel { position: static; max-height: none; }

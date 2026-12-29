@@ -60,7 +60,7 @@ export async function renderOverview(ctx) {
         <section class="panel flush"><div class="panel-head"><h2>Active work</h2><a href="#/jobs?status=active">View all jobs</a></div><div id="overview-active" class="panel-body activity-list">${activeHtml(snapshot)}</div></section>
         <div class="stack">
           <section class="panel"><div class="panel-head"><h2>Publishing readiness</h2></div><div id="overview-publishers" class="panel-body platform-grid">${publishersHtml(snapshot)}</div></section>
-          <section class="panel"><div class="panel-head"><h2>Storage and environment</h2></div><div class="panel-body"><p><strong>${esc(snapshot.storage)}</strong> storage</p><p class="muted">Environment: ${esc(snapshot.env)}. ${snapshot.facelessEnabled ? "Faceless generation is enabled." : "Faceless generation is disabled."}</p><a href="#/system">Inspect system health</a></div></section>
+          <section class="panel"><div class="panel-head"><h2>Storage and environment</h2></div><div class="panel-body"><p><strong>${esc(snapshot.storage)}</strong> storage</p><p class="muted">Environment: ${esc(snapshot.env)}. ${snapshot.facelessEnabled ? "Faceless generation is enabled." : "Faceless generation is disabled."}</p><a href="#/storage">Manage storage</a> · <a href="#/system">Inspect system health</a></div></section>
         </div>
       </div>
     </section>`;

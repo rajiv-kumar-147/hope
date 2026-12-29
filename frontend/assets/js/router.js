@@ -1,4 +1,4 @@
-export const PAGES = ["overview", "create", "jobs", "approvals", "library", "publishing", "analytics", "system"];
+export const PAGES = ["overview", "create", "jobs", "approvals", "library", "storage", "publishing", "analytics", "system"];
 
 export function parseRoute(hash = location.hash) {
   const raw = String(hash || "#/overview").replace(/^#/, "");

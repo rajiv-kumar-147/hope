@@ -4,13 +4,13 @@ import { href } from "../router.js";
 const icons = {
   overview: "<path d='M3 3h7v7H3zM14 3h7v4h-7zM14 11h7v10h-7zM3 14h7v7H3z'/>",
   create: "<path d='M12 5v14M5 12h14'/>", jobs: "<path d='M4 7h16v12H4zM8 7V4h8v3'/>",
-  approvals: "<path d='m5 12 4 4L19 6'/>", library: "<path d='M4 5h6l2 2h8v12H4z'/>",
+  approvals: "<path d='m5 12 4 4L19 6'/>", library: "<path d='M4 5h6l2 2h8v12H4z'/>", storage: "<path d='M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01'/>",
   publishing: "<path d='M12 19V5m-5 5 5-5 5 5M5 19h14'/>", analytics: "<path d='M4 19V9m6 10V5m6 14v-7m4 7H2'/>",
   system: "<circle cx='12' cy='12' r='3'/><path d='M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z'/>",
 };
 export const NAV = [
   ["overview", "Overview"], ["create", "Create"], ["jobs", "Jobs"], ["approvals", "Approvals"],
-  ["library", "Library"], ["publishing", "Publishing"], ["analytics", "Analytics"], ["system", "System"],
+  ["library", "Library"], ["storage", "Storage"], ["publishing", "Publishing"], ["analytics", "Analytics"], ["system", "System"],
 ];
 export function navHtml(active) {
   return NAV.map(([id, label]) => `<a class="nav-link" href="${href(id)}" ${id === active ? 'aria-current="page"' : ""}><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">${icons[id]}</svg>${label}</a>`).join("");
