@@ -147,6 +147,29 @@ async def edit(clip_id: str, body: EditIn, db: AsyncSession = Depends(get_db)):
         return fail("edit_failed", str(exc)[:500])
 
 
+@router.post("/clips/{clip_id}/thumbnail")
+async def regenerate_thumbnail(clip_id: str,
+                               db: AsyncSession = Depends(get_db),
+                               clips_uc=Depends(get_clips_uc)):
+    try:
+        clip = (await db.execute(
+            select(Clip).where(Clip.id == clip_id))).scalars().first()
+        if clip is None:
+            return fail("not_found", "clip not found")
+        approval = await ApprovalUseCase().get(db, clip_id)
+        if approval is not None and approval.workflow_job_id:
+            wf = (await db.execute(select(WorkflowJob).where(
+                WorkflowJob.id == approval.workflow_job_id))).scalars().first()
+            if wf is not None and str(
+                    (wf.payload or {}).get("kind") or "") == "faceless":
+                return fail("thumbnail_scope",
+                            "AI thumbnails apply to movie clips and reels only")
+        thumb = await clips_uc.regenerate_thumbnail(db, clip)
+        return ok({"clip_id": clip.id, "thumb": thumb})
+    except Exception as exc:
+        return fail("thumbnail_failed", str(exc)[:500])
+
+
 @router.post("/clips/{clip_id}/regenerate")
 async def regenerate(clip_id: str, body: RegenerateIn,
                      db: AsyncSession = Depends(get_db),

@@ -233,12 +233,21 @@ class PublishUseCase:
             pass  # already publishing/published
 
         uploader = pub_factory.create(post.platform)
+        thumb_path = ""
+        try:
+            local_thumb = self._storage.local_path(clip.thumb or "")
+            if local_thumb is not None and local_thumb.is_file():
+                thumb_path = str(local_thumb)
+        except Exception:
+            thumb_path = ""
         payload = ClipPayload(
             clip_id=clip.id, title=clip.title, description=clip.description or "",
             hashtags=[t for t in (clip.hashtags or "").split(",") if t],
             video_url=clip.s3_url,
             duration_seconds=max(0.0, float(
-                (clip.end or 0.0) - (clip.start or 0.0))))
+                (clip.end or 0.0) - (clip.start or 0.0))),
+            thumbnail_url=(clip.thumb or ""),
+            thumbnail_path=thumb_path)
         try:
             file_path = await self._resolve_file(clip.s3_url)
             ext_id = await uploader.publish(payload, file_path)

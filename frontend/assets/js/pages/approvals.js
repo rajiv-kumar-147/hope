@@ -24,7 +24,7 @@ function reviewHtml(item, base, evidence = {}) {
       <label class="field" for="approval-tags" style="margin-top:14px"><span>Hashtags</span><input id="approval-tags" name="hashtags" value="${esc(Array.isArray(item.hashtags) ? item.hashtags.join(",") : item.hashtags || "")}" placeholder="facts, science"></label>
       ${evidenceHtml(evidence)}
       <fieldset style="margin-top:16px"><legend>Operator review</legend><div class="check-row"><label><input type="checkbox"> Hook is clear</label><label><input type="checkbox"> Captions are readable</label><label><input type="checkbox"> Media is accurate</label></div></fieldset>
-      <div class="actions" style="margin-top:18px"><button class="button secondary" type="submit">Save metadata</button><button class="button" type="button" data-action="approve">Approve</button>${item.workflow_kind === "faceless" ? '<button class="button" type="button" data-action="publish-reel">Approve & publish reel</button>' : ""}<button class="button danger" type="button" data-action="reject">Reject</button><button class="button secondary" type="button" data-action="regenerate">Regenerate</button></div>
+      <div class="actions" style="margin-top:18px"><button class="button secondary" type="submit">Save metadata</button><button class="button" type="button" data-action="approve">Approve</button>${item.workflow_kind === "faceless" ? '<button class="button" type="button" data-action="publish-reel">Approve & publish reel</button>' : '<button class="button secondary" type="button" data-action="thumbnail">New AI thumbnail</button>'}<button class="button danger" type="button" data-action="reject">Reject</button><button class="button secondary" type="button" data-action="regenerate">Regenerate</button></div>
     </form>
   </div>${rawDetails(item)}</div>`;
 }
@@ -55,6 +55,12 @@ export async function renderApprovals(ctx) {
         return;
       }
       if (action === "reject") { const reason = window.prompt("Reason for rejection (kept with the review):", "Needs revision"); if (reason === null) return; body = { reason }; }
+      if (action === "thumbnail") {
+        setBusy(button, true, "Choosing frame…");
+        try { await ctx.api.post(`/api/clips/${selected.clip_id}/thumbnail`); ctx.toast("New AI thumbnail ready."); await renderApprovals(ctx); }
+        catch (error) { ctx.toast(error.message, true); setBusy(button, false); }
+        return;
+      }
       if (action === "regenerate") body = { strategy: "scene", subtitles: true, subtitle_lang: "hinglish" };
       setBusy(button, true, action === "approve" ? "Approving…" : "Working…");
       try { await ctx.api.post(`/api/clips/${selected.clip_id}/${action}`, body); ctx.toast(action === "approve" ? "Clip approved." : action === "reject" ? "Clip rejected." : "Regeneration started."); await renderApprovals(ctx); }

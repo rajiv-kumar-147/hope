@@ -210,6 +210,14 @@ class Settings(BaseSettings):
     NOVA_SCRIPT_MODEL_FALLBACKS: str = "nova-pro-v1,nova-micro-v1"
     GROQ_SCRIPT_MODEL: str = "openai/gpt-oss-120b"
     GEMINI_SCRIPT_MODEL: str = "gemini-2.0-flash"
+    # Movie -> clips/reels AI thumbnail picker: one small vision call picks the
+    # best frame from a numbered contact sheet and writes a short cover hook.
+    # The final thumbnail is always rendered locally by FFmpeg (never a grid).
+    CLIP_AI_THUMBNAILS: bool = True
+    THUMBNAIL_VISION_PROVIDERS: str = "gemini"  # optional fallbacks, e.g. "gemini,groq"
+    THUMBNAIL_VISION_MODEL: str = "gemini-2.0-flash"
+    THUMBNAIL_VISION_MODEL_FALLBACKS: str = "gemini-2.5-flash"
+    THUMBNAIL_VISION_GROQ_MODEL: str = "meta-llama/llama-4-scout-17b-16e-instruct"
     COHERE_SCRIPT_MODEL: str = "command-r-plus-08-2024"
     CEREBRAS_SCRIPT_MODEL: str = "gpt-oss-120b"
     MISTRAL_API_KEY: str = ""

@@ -12,11 +12,13 @@ from pathlib import Path
 
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.core.db import get_session_factory, run_with_db_keepalive
 from app.core.storage import Storage
 from app.infrastructure.clippers import ffmpeg_clipper
 from app.infrastructure.clippers.factory import ClipperFactory
 from app.infrastructure.db_models import Clip, Job, MasterVideo, Source
+from app.infrastructure.thumbnails import ai_selector
 
 
 def clip_out(c: Clip) -> dict:
@@ -102,6 +104,12 @@ class ClipsUseCase:
         await db.commit()
         await db.refresh(job)
         src_file = ""
+        source_title = ""
+        if mv.source_id:
+            src_row = (await db.execute(
+                select(Source).where(Source.id == mv.source_id))).scalars().first()
+            if src_row is not None:
+                source_title = src_row.title or ""
         try:
             src_file = await run_with_db_keepalive(
                 db, ffmpeg_clipper.resolve_source_to_file(
@@ -131,6 +139,7 @@ class ClipsUseCase:
                 # Scroll-stopper: burn the hook over the opening ~2.4s before
                 # subtitles/end card, so the reel's auto-cover frame carries
                 # the headline instead of a random mid-scene frame.
+                hook_applied = False
                 if hook_text and cut.get("real"):
                     hooked = str(Path(tmp_dir) / f"clip_{i}_hook.mp4")
                     if await run_with_db_keepalive(
@@ -138,6 +147,7 @@ class ClipsUseCase:
                                 ffmpeg_clipper.add_hook_overlay,
                                 tmp_out, hooked, hook_text, 2.4, ratio)):
                         tmp_out = hooked
+                        hook_applied = True
                 if subtitles and cut.get("real"):
                     try:
                         from app.core.config import get_settings as _cfg
@@ -171,6 +181,7 @@ class ClipsUseCase:
                                     subs_used += 1
                     except Exception:
                         pass  # subtitles are best-effort; never fail the clip
+                end_card_applied = False
                 if end_card_lines and cut.get("real"):
                     if ratio == "16:9":
                         card_w, card_h = 1280, 720
@@ -189,6 +200,7 @@ class ClipsUseCase:
                         raise RuntimeError(
                             "could not append the WATCH FULL end card")
                     tmp_out = card_out
+                    end_card_applied = True
                 if require_audible and cut.get("real"):
                     # Never upload a mute clip/reel for social publishing.
                     # This checks the encoded file (including any end card)
@@ -204,13 +216,47 @@ class ClipsUseCase:
                 if cut.get("real") or ffmpeg_clipper.ffmpeg_available():
                     tmp_th_dir = tempfile.mkdtemp(prefix="hope_th_")
                     tmp_thumb = str(Path(tmp_th_dir) / f"th_{i}.jpg")
-                    th_text = thumbnail_text or f"PART {i + 1} | WATCH TILL END"
-                    got = await run_with_db_keepalive(
-                        db, asyncio.to_thread(
-                            ffmpeg_clipper.grab_thumbnail,
-                            src_file, (w.start + w.end) / 2, tmp_thumb,
-                            th_text, ratio,
-                            thumbnail_style or "yellow_outline"))
+                    default_text = (thumbnail_text
+                                    or f"PART {i + 1} | WATCH TILL END")
+                    style = thumbnail_style or "yellow_outline"
+                    got = None
+                    # AI thumbnail helper: movie -> clip/reel only. One cheap
+                    # vision call picks the best frame from a small contact
+                    # sheet; the published file is still one clean FFmpeg frame.
+                    if (cut.get("real") and ffmpeg_clipper.ffmpeg_available()
+                            and get_settings().CLIP_AI_THUMBNAILS):
+                        try:
+                            clip_duration = await asyncio.to_thread(
+                                ffmpeg_clipper.probe_duration, tmp_out,
+                                max(1.0, float(w.end - w.start)))
+                            thumb_context = " | ".join(x for x in (
+                                source_title or context or "",
+                                hook_text or "", thumbnail_text or "") if x)
+                            plan = await run_with_db_keepalive(
+                                db, ai_selector.choose_thumbnail(
+                                    tmp_out, clip_duration,
+                                    context=thumb_context or mv.id,
+                                    ratio=ratio,
+                                    skip_start=2.7 if hook_applied else 0.35,
+                                    skip_end=(float(end_card_seconds)
+                                              if end_card_applied else 0.0)))
+                            if plan:
+                                th_text = (thumbnail_text
+                                           or plan.get("text") or default_text)
+                                got = await run_with_db_keepalive(
+                                    db, asyncio.to_thread(
+                                        ffmpeg_clipper.grab_thumbnail,
+                                        tmp_out,
+                                        max(0.0, float(plan.get("time") or 0)),
+                                        tmp_thumb, th_text, ratio, style))
+                        except Exception:
+                            got = None  # AI best-effort; local fallback below
+                    if not got:
+                        got = await run_with_db_keepalive(
+                            db, asyncio.to_thread(
+                                ffmpeg_clipper.grab_thumbnail,
+                                src_file, (w.start + w.end) / 2, tmp_thumb,
+                                default_text, ratio, style))
                     if got and Path(got).is_file():
                         thumb_url = await self._storage.put_file(
                             f"{job.id}_{i}.jpg", got, content_type="image/jpeg")
@@ -320,3 +366,53 @@ class ClipsUseCase:
         await db.commit()
         await db.refresh(row)
         return row
+
+    async def regenerate_thumbnail(self, db, clip: Clip) -> str:
+        """Re-run the AI frame pick for an existing movie clip/reel cover."""
+        tmp_dir = tempfile.mkdtemp(prefix="hope_rethumb_")
+        src_file = ""
+        try:
+            local_dir = (self._storage.local_dir.as_posix()
+                         if hasattr(self._storage.local_dir, "as_posix")
+                         else str(self._storage.local_dir))
+            src_file = await run_with_db_keepalive(
+                db, ffmpeg_clipper.resolve_source_to_file(
+                    clip.s3_url, local_dir))
+            duration = await asyncio.to_thread(
+                ffmpeg_clipper.probe_duration, src_file,
+                max(1.0, float((clip.end or 0.0) - (clip.start or 0.0))))
+            width, height = await asyncio.to_thread(
+                ffmpeg_clipper.probe_size, src_file)
+            ratio = ("16:9" if width > height else
+                     "1:1" if width and width == height else "9:16")
+            plan = await run_with_db_keepalive(
+                db, ai_selector.choose_thumbnail(
+                    src_file, duration, context=clip.title or "",
+                    ratio=ratio,
+                    skip_start=2.7 if duration > 6 else 0.35))
+            at = float((plan or {}).get("time") or duration / 2)
+            text = (plan or {}).get("text") or "WATCH TILL END"
+            dest = str(Path(tmp_dir) / "thumb.jpg")
+            got = await run_with_db_keepalive(
+                db, asyncio.to_thread(
+                    ffmpeg_clipper.grab_thumbnail, src_file, at, dest,
+                    text, ratio, "yellow_outline"))
+            if not got or not Path(got).is_file():
+                raise RuntimeError("thumbnail render failed (ffmpeg missing)")
+            new_thumb = await self._storage.put_file(
+                f"{clip.id}_thumb.jpg", got, content_type="image/jpeg")
+            old_thumb = clip.thumb or ""
+            clip.thumb = new_thumb
+            await db.commit()
+            await db.refresh(clip)
+            if (old_thumb and old_thumb != new_thumb
+                    and self._storage.owns_url(old_thumb)):
+                try:
+                    await self._storage.delete_url(old_thumb)
+                except Exception:
+                    pass
+            return new_thumb
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if src_file and "hope_clip_src_" in src_file:
+                shutil.rmtree(str(Path(src_file).parent), ignore_errors=True)

@@ -16,6 +16,8 @@ class ClipPayload:
     hashtags: list[str]
     video_url: str  # /media/... local or http(s)
     duration_seconds: float = 0.0
+    thumbnail_url: str = ""  # public thumbnail URL (http(s)) if available
+    thumbnail_path: str = ""  # local thumbnail file for direct upload
 
 
 def build_caption(title: str, description: str, hashtags: list[str]) -> str:

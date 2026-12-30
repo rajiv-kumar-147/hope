@@ -10,6 +10,7 @@ Needs YOUTUBE_ACCESS_TOKEN (OAuth). No token -> honest error.
 """
 
 import uuid
+from pathlib import Path
 
 import httpx
 
@@ -64,4 +65,31 @@ class YoutubeUploader(BasePublisher):
             vid = r.json().get("id", "")
         if not vid:
             raise RuntimeError("youtube upload unclear")
+        if clip.thumbnail_path or clip.thumbnail_url:
+            try:
+                await self._set_thumbnail(clip, str(vid))
+            except Exception:
+                pass  # custom cover is best-effort; never fail the upload
         return str(vid)
+
+    async def _set_thumbnail(self, clip: ClipPayload, video_id: str) -> None:
+        """Upload the AI-picked cover as the YouTube custom thumbnail."""
+        data = b""
+        if clip.thumbnail_path and Path(clip.thumbnail_path).is_file():
+            data = Path(clip.thumbnail_path).read_bytes()
+        elif clip.thumbnail_url.startswith("http"):
+            async with httpx.AsyncClient(timeout=20,
+                                         follow_redirects=True) as c:
+                img = await c.get(clip.thumbnail_url)
+                img.raise_for_status()
+                data = img.content
+        if not data:
+            return
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.post(
+                "https://www.googleapis.com/upload/youtube/v3/thumbnails/set",
+                params={"videoId": video_id, "uploadType": "media"},
+                headers={"Authorization": f"Bearer {self._token}",
+                         "Content-Type": "image/jpeg"},
+                content=data)
+            r.raise_for_status()

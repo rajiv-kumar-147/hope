@@ -63,20 +63,36 @@ class BotApiClient:
             r.raise_for_status()
             return r.json()
 
-    async def send_video(self, chat_id: str, file_path: str, caption: str = "") -> int:
+    async def send_video(self, chat_id: str, file_path: str, caption: str = "",
+                         thumbnail_path: str = "",
+                         thumbnail_url: str = "") -> int:
         """Upload a video file to a chat/channel. Returns message_id.
 
         Docs: https://core.telegram.org/bots/api#sendvideo
-        Bot upload limit ~50MB; caption limit 1024 chars.
+        Bot upload limit ~50MB; caption limit 1024 chars. Optional thumbnail
+        accepts a local image upload or a public http(s) image URL.
         """
+        data = {"chat_id": chat_id,
+                "caption": (caption or "")[:1024],
+                "supports_streaming": "true"}
+        files = None
         async with httpx.AsyncClient(timeout=120) as c:
             with open(file_path, "rb") as f:
-                r = await c.post(
-                    f"{self.base}/sendVideo",
-                    data={"chat_id": chat_id,
-                          "caption": (caption or "")[:1024],
-                          "supports_streaming": "true"},
-                    files={"video": (Path(file_path).name, f, "video/mp4")})
+                if thumbnail_path and Path(thumbnail_path).is_file():
+                    with open(thumbnail_path, "rb") as t:
+                        files = {
+                            "video": (Path(file_path).name, f, "video/mp4"),
+                            "thumbnail": (Path(thumbnail_path).name, t,
+                                          "image/jpeg"),
+                        }
+                        r = await c.post(f"{self.base}/sendVideo",
+                                         data=data, files=files)
+                else:
+                    if thumbnail_url.startswith("http"):
+                        data["thumbnail"] = thumbnail_url
+                    files = {"video": (Path(file_path).name, f, "video/mp4")}
+                    r = await c.post(f"{self.base}/sendVideo",
+                                     data=data, files=files)
             r.raise_for_status()
             data = r.json()
         if not data.get("ok"):

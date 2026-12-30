@@ -15,6 +15,7 @@ def client(tmp_path, monkeypatch):
     db_file = (tmp_path / "hope_m5.db").resolve()
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file.as_posix()}")
     monkeypatch.setenv("SKIP_SCHEDULER", "True")
+    monkeypatch.setenv("CLIP_AI_THUMBNAILS", "False")
     from app.core import config as cfg
     from app.core import db as dbmod
 

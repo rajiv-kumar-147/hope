@@ -36,11 +36,14 @@ class InstagramUploader(BasePublisher):
 
     async def _do_upload(self, clip: ClipPayload, file_path: str) -> str:
         caption = build_caption(clip.title, clip.description, clip.hashtags)
+        data = {"access_token": self._token, "media_type": "REELS",
+                "video_url": clip.video_url, "caption": caption}
+        if clip.thumbnail_url.startswith("http"):
+            data["cover_url"] = clip.thumbnail_url
         async with httpx.AsyncClient(timeout=30) as c:
             r = await c.post(
                 f"{_GRAPH_HOST}/{_GRAPH_VERSION}/{self._user}/media",
-                data={"access_token": self._token, "media_type": "REELS",
-                      "video_url": clip.video_url, "caption": caption})
+                data=data)
             r.raise_for_status()
             creation_id = r.json().get("id", "")
             if not creation_id:

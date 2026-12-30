@@ -1608,6 +1608,7 @@ class TelegramControlService:
                     end_card_lines=lines,
                     end_card_seconds=float(
                         self._settings.MOVIE_REEL_END_CARD_SECONDS),
+                    context=job.movie_title or job.series_key or "",
                     require_audible=True,
                     user_id=job.user_id)
                 new_ids = (reel_job.result or {}).get("clip_ids", [])

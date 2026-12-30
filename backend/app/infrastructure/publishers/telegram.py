@@ -25,5 +25,8 @@ class TelegramUploader(BasePublisher):
 
     async def _do_upload(self, clip: ClipPayload, file_path: str) -> str:
         caption = build_caption(clip.title, clip.description, clip.hashtags)
-        msg_id = await self._client.send_video(self._channel, file_path, caption)
+        msg_id = await self._client.send_video(
+            self._channel, file_path, caption,
+            thumbnail_path=clip.thumbnail_path,
+            thumbnail_url=clip.thumbnail_url)
         return str(msg_id)
