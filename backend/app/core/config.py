@@ -215,8 +215,9 @@ class Settings(BaseSettings):
     # The final thumbnail is always rendered locally by FFmpeg (never a grid).
     CLIP_AI_THUMBNAILS: bool = True
     THUMBNAIL_VISION_PROVIDERS: str = "gemini"  # optional fallbacks, e.g. "gemini,groq"
-    THUMBNAIL_VISION_MODEL: str = "gemini-2.0-flash"
-    THUMBNAIL_VISION_MODEL_FALLBACKS: str = "gemini-2.5-flash"
+    THUMBNAIL_VISION_MODEL: str = "gemini-3.5-flash-lite"
+    THUMBNAIL_VISION_MODEL_FALLBACKS: str = (
+        "gemini-3.5-flash,gemini-3.1-flash-lite,gemini-flash-lite-latest")
     THUMBNAIL_VISION_GROQ_MODEL: str = "meta-llama/llama-4-scout-17b-16e-instruct"
     COHERE_SCRIPT_MODEL: str = "command-r-plus-08-2024"
     CEREBRAS_SCRIPT_MODEL: str = "gpt-oss-120b"

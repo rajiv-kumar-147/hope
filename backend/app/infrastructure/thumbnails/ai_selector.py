@@ -208,7 +208,8 @@ async def choose_thumbnail(video: str, duration: float, *, context: str = "",
             available = {
                 "gemini": (
                     "gemini", s.GEMINI_API_KEY,
-                    getattr(s, "THUMBNAIL_VISION_MODEL", "gemini-2.0-flash"),
+                    getattr(s, "THUMBNAIL_VISION_MODEL",
+                            "gemini-3.5-flash-lite"),
                     _gemini_vision),
                 "groq": (
                     "groq", s.GROQ_API_KEY,
