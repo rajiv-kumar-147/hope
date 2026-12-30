@@ -155,6 +155,65 @@ async def fetch_options(bot_username: str, query: str, timeout: int = 25, idle_g
         await client.disconnect()
 
 
+async def download_bot_message_media(bot_username: str, message_id: int,
+                                     dest_dir: str, progress_cb=None) -> ChannelFile:
+    """Download the movie file attached to a message in the control-bot chat.
+
+    The admin forwards/sends the movie directly to Hope's bot. Bot API
+    downloads are capped at ~20MB, so the Telethon user session (same
+    account) reads that message and downloads the media over MTProto.
+    """
+    import re
+
+    client = build_client()
+    await client.connect()
+    try:
+        entity = await client.get_entity(bot_username)
+        msgs = await client.get_messages(entity, ids=[int(message_id)])
+        msg = msgs[0] if isinstance(msgs, list) else msgs
+        if msg is None:
+            raise RuntimeError("Telegram message not found; please send the movie again.")
+        f = getattr(msg, "file", None)
+        if not f:
+            raise RuntimeError("This Telegram message has no downloadable movie file.")
+        raw_name = str(getattr(f, "name", None) or f"tg_movie_{message_id}.mp4")
+        name = Path(raw_name).name
+        name = re.sub(r"[^\w.\-() +\[\]]+", "_", name, flags=re.UNICODE).strip(" .")
+        if not name:
+            name = f"tg_movie_{message_id}.mp4"
+        if not Path(name).suffix:
+            name += ".mp4"
+        Path(dest_dir).mkdir(parents=True, exist_ok=True)
+        dest_file = Path(dest_dir) / name
+
+        def _cb(done: int, total: int) -> None:
+            if progress_cb and total:
+                try:
+                    res = progress_cb(done, total)
+                    if asyncio.iscoroutine(res):
+                        asyncio.create_task(res)
+                except Exception:
+                    pass
+
+        path = await msg.download_media(file=str(dest_file), progress_callback=_cb)
+        if not path:
+            raise RuntimeError("Telegram did not return the movie file.")
+        out = Path(str(path))
+        if not out.is_file() or out.stat().st_size <= 0:
+            raise RuntimeError("Downloaded movie file is empty.")
+        dt = getattr(msg, "date", None)
+        return ChannelFile(
+            message_id=int(message_id),
+            file_id="",
+            file_name=out.name,
+            mime=str(getattr(f, "mime_type", "") or ""),
+            size=out.stat().st_size,
+            date=int(dt.timestamp()) if dt else 0,
+        )
+    finally:
+        await client.disconnect()
+
+
 async def download_option(bot_username: str, option: FriendOption, dest_dir: str, progress_cb=None) -> ChannelFile:
     """Click/select the option, wait for the file message, download it."""
     from app.core.config import get_settings

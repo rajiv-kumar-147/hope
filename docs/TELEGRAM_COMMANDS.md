@@ -89,6 +89,24 @@ movie into 10-15 minute full parts plus one short reel per part.
     regenerate, or skip.
 11. Approved reels are uploaded to the selected platform.
 
+### Sending a movie file directly
+
+You can also send a movie video/file (`.mp4`, `.mkv`, `.mov`, etc.) straight to
+the bot, including a forwarded file up to Telegram's 4 GB limit. Hope:
+
+1. Replies `Movie received … Downloading from Telegram`.
+2. Downloads the file through the Telethon user session (`TG_API_ID`,
+   `TG_API_HASH`, `TELEGRAM_SESSION_STRING`) because Bot API downloads are
+   capped at 20 MB.
+3. Saves it as a `telegram` source and queues the same sequential full-part +
+   reel pipeline with your current movie settings.
+4. Uses a unique series key if a sequence with that title already exists, so
+   `/ai continue` works for the newly uploaded movie.
+
+Use `/cancel` while it is downloading to stop the import. Non-video documents
+are rejected with a short hint. The caption is used as the title only when it is
+short; otherwise the filename is cleaned into the movie title.
+
 ### Important behaviour
 
 - The movie name is not passed as an argument to `/new`. Send `/new` first, then

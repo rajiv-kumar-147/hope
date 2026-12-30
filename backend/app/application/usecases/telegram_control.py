@@ -11,9 +11,13 @@ Security model:
 import asyncio
 import html
 import re
+import shutil
 import sys
+import tempfile
+import time
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -33,12 +37,13 @@ from app.core.config import get_settings
 from app.core.db import get_session_factory
 from app.core.storage import build_storage
 from app.infrastructure.db_models import (Clip, ClipApproval, Job,
+                                          MovieSequence, Source,
                                           TelegramUpdate, TelegramUserState,
                                           WorkflowJob)
 
 HELP = """<b>Hope — movie to reels</b>
 
-/new — start a new movie job
+/new — start a new movie job (or send a movie file/video directly)
 /reel [topic] [english] — choose a fresh AI-reel angle
   examples: /reel · /reel discipline · /reel trending · /reel finance hinglish
   (/reel with no topic picks an unused motivation angle)
@@ -171,6 +176,64 @@ def _fmt_time(dt: datetime | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%M") if dt else "?"
 
 
+_MOVIE_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv",
+               ".wmv", ".mpg", ".mpeg", ".ts", ".3gp", ".ogv")
+TELEGRAM_MOVIE_MAX_BYTES = 4 * 1024 * 1024 * 1024  # MTProto user-session limit
+
+
+def _fmt_size(size: int | float) -> str:
+    n = float(size or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _telegram_movie_info(msg: dict) -> dict | None:
+    """Extract a movie attachment from a Telegram message (video or file)."""
+    for key in ("video", "document"):
+        media = msg.get(key)
+        if not isinstance(media, dict):
+            continue
+        name = str(media.get("file_name") or "").strip()
+        mime = str(media.get("mime_type") or "").strip().lower()
+        is_video = (
+            key == "video"
+            or mime.startswith("video/")
+            or name.lower().endswith(_MOVIE_EXTS)
+        )
+        if not is_video:
+            if key == "document":
+                return {"unsupported": True, "file_name": name}
+            continue
+        try:
+            size = int(media.get("file_size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        return {
+            "message_id": int(msg.get("message_id") or 0),
+            "file_id": str(media.get("file_id") or ""),
+            "file_name": name,
+            "mime": mime,
+            "size": size,
+            "caption": str(msg.get("caption") or "").strip(),
+            "kind": key,
+        }
+    return None
+
+
+def _movie_title_from_media(info: dict) -> str:
+    caption = (info.get("caption") or "").strip()
+    if caption and len(caption) <= 120 and not caption.startswith("/"):
+        return caption
+    name = info.get("file_name") or "Telegram movie"
+    stem = re.sub(r"\.[A-Za-z0-9]{2,4}$", "", Path(name).name) or "Telegram movie"
+    stem = re.sub(r"[._]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    return (stem or "Telegram movie")[:140]
+
+
 class TelegramControlService:
     def __init__(self, bot, *, session_factory=None, settings=None,
                  storage=None, friend_uc=None, clips_uc=None,
@@ -196,6 +259,7 @@ class TelegramControlService:
         self._workflow = WorkflowUseCase()
         self._movie_parts = MoviePartUseCase()
         self._background: set[asyncio.Task] = set()
+        self._ingest_tasks: dict[str, asyncio.Task] = {}
 
     def _spawn(self, coro) -> asyncio.Task:
         """Run a background coroutine and keep a strong reference to it."""
@@ -216,6 +280,214 @@ class TelegramControlService:
 
         task.add_done_callback(_done)
         return task
+
+    async def _on_telegram_movie(self, db, st, uid: int, chat_id,
+                                 info: dict) -> None:
+        """Accept a movie video/file sent directly to the bot."""
+        key = str(uid)
+        running = self._ingest_tasks.get(key)
+        if running is not None and not running.done():
+            await self._bot.send_message(
+                chat_id, "A movie is already downloading. Wait for it to "
+                         "finish or use /cancel.")
+            return
+        size = int(info.get("size") or 0)
+        if size > TELEGRAM_MOVIE_MAX_BYTES:
+            await self._bot.send_message(
+                chat_id, "This movie is larger than Telegram's 4 GB file limit.")
+            return
+        title = _movie_title_from_media(info)
+        settings = self._movie_settings(st)
+        ack = await self._bot.send_message(
+            chat_id,
+            f"📥 Movie received: <b>{html.escape(title)}</b>"
+            + (f" ({_fmt_size(size)})" if size else "")
+            + "\nDownloading from Telegram, then clipping will start…")
+        status_id = ack.get("message_id") if isinstance(ack, dict) else None
+        prev_state = st.state if st.state in ("idle", "ai_mode") else "idle"
+        prev_data = {k: v for k, v in (st.data or {}).items()
+                     if k not in ("workflow_job_id", "query")}
+        prev_data["chat_id"] = chat_id
+        await self._set_state(
+            db, st, "downloading_movie",
+            {**(st.data or {}), "chat_id": chat_id,
+             "download": {"file_name": info.get("file_name", ""),
+                          "message_id": info.get("message_id", 0),
+                          "size": size}})
+        task = self._spawn(self._ingest_telegram_movie(
+            uid, chat_id, info, title, settings, prev_state, prev_data,
+            status_id))
+        self._ingest_tasks[key] = task
+
+        def _clear(finished: asyncio.Task) -> None:
+            if self._ingest_tasks.get(key) is finished:
+                self._ingest_tasks.pop(key, None)
+
+        task.add_done_callback(_clear)
+
+    async def _ingest_telegram_movie(self, uid: int, chat_id, info: dict,
+                                     title: str, settings: dict,
+                                     prev_state: str, prev_data: dict,
+                                     status_id: int | None = None) -> None:
+        from app.infrastructure.movies import telethon_big
+
+        tmpdir = tempfile.mkdtemp(prefix="hope_tg_movie_")
+        url = ""
+        src_id = ""
+        wf_id = ""
+        started = False
+        last = {"at": 0.0, "pct": -1}
+
+        async def _cleanup_unstarted() -> None:
+            if src_id:
+                try:
+                    async with self._session_factory() as db:
+                        if wf_id:
+                            wf_row = (await db.execute(
+                                select(WorkflowJob).where(
+                                    WorkflowJob.id == wf_id)
+                            )).scalars().first()
+                            if wf_row is not None:
+                                await db.delete(wf_row)
+                        src_row = (await db.execute(
+                            select(Source).where(Source.id == src_id)
+                        )).scalars().first()
+                        if src_row is not None:
+                            await db.delete(src_row)
+                        await db.commit()
+                except Exception:
+                    pass
+            if url:
+                try:
+                    await self._storage.delete_url(url)
+                except Exception:
+                    pass
+
+        async def _edit(text: str) -> None:
+            if not status_id:
+                return
+            try:
+                await self._bot.edit_message_text(chat_id, status_id, text)
+            except Exception:
+                pass
+
+        def _progress(done: int, total: int) -> None:
+            if not total:
+                return
+            now = time.monotonic()
+            pct = int(done * 100 / max(1, total))
+            if status_id and pct != last["pct"] and (
+                    now - last["at"] >= 10 or pct >= 100):
+                last["at"] = now
+                last["pct"] = pct
+                try:
+                    self._spawn(_edit(
+                        f"📥 Downloading <b>{html.escape(title)}</b>: "
+                        f"{pct}% ({_fmt_size(done)} / {_fmt_size(total)})"))
+                except Exception:
+                    pass
+
+        try:
+            size = int(info.get("size") or 0)
+            free = shutil.disk_usage(tmpdir).free
+            needed = (size * 2 + 512 * 1024 * 1024
+                      if getattr(self._storage, "backend", "local") == "local"
+                      else size + 512 * 1024 * 1024)
+            if size and free < needed:
+                raise RuntimeError(
+                    f"Not enough free disk space ({_fmt_size(free)} free).")
+            bot_info = await self._bot.call("getMe")
+            bot_username = (bot_info or {}).get("username") if isinstance(bot_info, dict) else ""
+            if not bot_username:
+                raise RuntimeError("Could not resolve the control bot username.")
+            got = await telethon_big.download_bot_message_media(
+                "@" + str(bot_username), int(info.get("message_id") or 0),
+                tmpdir, progress_cb=_progress)
+            local_file = Path(tmpdir) / got.file_name
+            if not local_file.is_file():
+                raise RuntimeError("Downloaded movie file not found.")
+            await _edit(f"📥 Downloaded <b>{html.escape(title)}</b> "
+                        f"({_fmt_size(local_file.stat().st_size)}). Saving…")
+            url = await self._storage.put_file(
+                got.file_name, str(local_file),
+                content_type=got.mime or info.get("mime") or "video/mp4")
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            tmpdir = ""
+            async with self._session_factory() as db:
+                src = Source(
+                    user_id=str(uid), type="telegram", title=title,
+                    metadata_json={"via": "telegram_bot_upload",
+                                   "file_name": got.file_name,
+                                   "message_id": int(info.get("message_id") or 0),
+                                   "size": int(got.size or 0)},
+                    video_url=url, telegram_file_id=info.get("file_id", ""),
+                    thumbnail="", virality_score=0)
+                db.add(src)
+                await db.commit()
+                await db.refresh(src)
+                src_id = src.id
+                base_key = series_uc.clean_key(title) or f"movie-{src.id[:8]}"
+                existing = (await db.execute(select(MovieSequence).where(
+                    MovieSequence.user_id == str(uid),
+                    MovieSequence.series_key == base_key))).scalars().first()
+                series_key = (base_key if existing is None
+                              else f"{base_key[:100]}-{src.id[:8]}")
+                full_url = settings.get("fullurl", "")
+                wf = await self._workflow.create_job(
+                    db, user_id=str(uid), movie_title=title,
+                    source_id=src.id, master_video_id=src.id,
+                    platform=settings.get("platform", "facebook"),
+                    series_key=series_key, full_url=full_url,
+                    payload={"settings": settings, "chat_id": chat_id,
+                             "query": title, "sequence_mode": True,
+                             "uploaded_via": "telegram"},
+                    state="QUEUED")
+                wf_id = wf.id
+                st = await self._state(db, uid)
+                await self._set_state(
+                    db, st, "processing",
+                    {**(st.data or {}), "workflow_job_id": wf.id,
+                     "chat_id": chat_id})
+            # Start the pipeline as its own task; the ingest slot must free up
+            # so /cancel targets the queued workflow, not this download task.
+            self._spawn(self._run_pipeline(wf_id))
+            started = True
+            await _edit(
+                f"✅ <b>{html.escape(title)}</b> ready. Queued "
+                f"<code>{wf_id}</code> — clipping now.")
+        except asyncio.CancelledError:
+            if not started:
+                await _cleanup_unstarted()
+                try:
+                    async with self._session_factory() as db:
+                        st = await self._state(db, uid)
+                        await self._set_state(
+                            db, st, "idle",
+                            {**prev_data, "chat_id": chat_id})
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            if started:
+                return
+            msg = str(exc)[:500]
+            await _cleanup_unstarted()
+            try:
+                async with self._session_factory() as db:
+                    st = await self._state(db, uid)
+                    await self._set_state(db, st, prev_state,
+                                          {**prev_data, "chat_id": chat_id})
+            except Exception:
+                pass
+            try:
+                await self._bot.send_message(
+                    chat_id, f"❌ Movie failed: {html.escape(msg)}\n"
+                             "Send the movie again or use /new to search by name.")
+            except Exception:
+                pass
+        finally:
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
 
     # ------------------------------------------------------------------ auth
     @property
@@ -251,6 +523,16 @@ class TelegramControlService:
             await self._bot.send_message(
                 chat_id, f"⛔ Unauthorized.\nYour Telegram id: <code>{uid}</code>\n"
                          "Ask the owner to add it to TELEGRAM_ADMIN_IDS.")
+            return
+        media = _telegram_movie_info(msg)
+        if media is not None:
+            if media.get("unsupported"):
+                await self._bot.send_message(
+                    chat_id, "Please send the movie as a video or movie file "
+                             "(mp4, mkv, mov, etc.).")
+                return
+            st = await self._state(db, uid)
+            await self._on_telegram_movie(db, st, uid, chat_id, media)
             return
         text = (msg.get("text") or "").strip()
         if not text:
@@ -434,6 +716,12 @@ class TelegramControlService:
                   f"{progress}{seq_line}\nError: {job.error or '-'}")
             return
         if cmd == "/cancel":
+            dl = self._ingest_tasks.get(str(uid))
+            if dl is not None and not dl.done():
+                dl.cancel()
+                await self._set_state(db, st, "idle", {"chat_id": chat_id})
+                await self._bot.send_message(chat_id, "Cancelled movie download.")
+                return
             job = await self._workflow.active_job(db, str(uid))
             if job is None:
                 await self._bot.send_message(chat_id, "No active job.")

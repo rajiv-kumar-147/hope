@@ -80,18 +80,28 @@ class _FakeBot:
         self.sent = []
         self.raw = []
         self.answered = []
+        self.edits = []
         self.configured = True
 
     async def send_message(self, chat_id, text, **kw):
         self.sent.append((chat_id, text))
         self.raw.append((chat_id, text, kw))
-        return {"ok": True}
+        return {"message_id": len(self.sent)}
 
     async def send_chat_action(self, chat_id, action):
         return {"ok": True}
 
     async def answer_callback_query(self, cb_id, text=""):
         self.answered.append((cb_id, text))
+        return {"ok": True}
+
+    async def call(self, method, **params):
+        if method == "getMe":
+            return {"username": "hope_test_bot"}
+        return {}
+
+    async def edit_message_text(self, chat_id, message_id, text, **kw):
+        self.edits.append((chat_id, message_id, text))
         return {"ok": True}
 
 
@@ -797,5 +807,181 @@ def test_retry_clears_stale_facebook_upload_state(db_env):
                 PublishRecord.clip_id == "clip-stale"))).scalars().one()
             assert post.status == "dead"
             assert rec.status == "failed"
+
+    asyncio.run(run())
+
+
+def test_telegram_movie_file_import_starts_clipping_job(db_env, tmp_path,
+                                                        monkeypatch):
+    """Forwarding/sending a movie file to the bot must start the pipeline."""
+    from pathlib import Path
+
+    from sqlalchemy import select
+
+    from app.application.usecases.telegram_control import TelegramControlService
+    from app.core.config import get_settings
+    from app.core.storage import Storage
+    from app.domain.entities import ChannelFile
+    from app.infrastructure.db_models import Source, WorkflowJob
+    from app.infrastructure.movies import telethon_big
+
+    async def run():
+        bot = _FakeBot()
+        storage = Storage(local_dir=str(tmp_path / "media"))
+        svc = TelegramControlService(
+            bot, settings=get_settings(), storage=storage,
+            friend_uc=_FakeUc(), clips_uc=_FakeUc(),
+            packaging_uc=_FakeUc(), publish_uc=_FakeUc())
+        called = []
+
+        async def fake_download(bot_username, message_id, dest_dir,
+                                progress_cb=None):
+            assert bot_username == "@hope_test_bot"
+            assert message_id == 77
+            out = Path(dest_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            p = out / "Doraemon.S20E49.1080p.mkv"
+            p.write_bytes(b"fake-movie-bytes")
+            return ChannelFile(
+                message_id=message_id, file_id="", file_name=p.name,
+                mime="video/x-matroska", size=p.stat().st_size, date=0)
+
+        async def fake_pipeline(job_id):
+            called.append(job_id)
+
+        monkeypatch.setattr(telethon_big, "download_bot_message_media",
+                            fake_download)
+        monkeypatch.setattr(svc, "_run_pipeline", fake_pipeline)
+
+        long_caption = (
+            "Doraemon S20E49-52 COMBINED 1080p DSNP WEB-DL x264 "
+            "(AAC 2.0 - 128Kbps) [Tel + Tam + Hin] ~ BoY ~ ANToNi.mkv "
+            "© @MVHuntUpdates"
+        )
+        assert len(long_caption) > 120
+        async with db_env.get_session_factory()() as db:
+            await svc.handle_update(db, {
+                "update_id": 880001,
+                "message": {
+                    "message_id": 77,
+                    "from": {"id": 111},
+                    "chat": {"id": 111},
+                    "caption": long_caption,
+                    "document": {
+                        "file_id": "file-77",
+                        "file_name": "Doraemon.S20E49.1080p.mkv",
+                        "file_size": 16,
+                        "mime_type": "video/x-matroska",
+                    },
+                },
+            })
+            assert svc._background
+            await asyncio.gather(*list(svc._background))
+
+        # Verify in a fresh session so committed background writes are visible.
+        async with db_env.get_session_factory()() as db:
+            wf_row = (await db.execute(select(WorkflowJob))).scalars().one()
+            src = (await db.execute(select(Source))).scalars().one()
+            assert wf_row.state == "QUEUED"
+            assert wf_row.source_id == src.id
+            assert wf_row.movie_title == "Doraemon S20E49 1080p"
+            assert wf_row.series_key == "doraemon-s20e49-1080p"
+            assert wf_row.payload["uploaded_via"] == "telegram"
+            settings = wf_row.payload["settings"]
+            assert settings["sequence_mode"] is True
+            assert settings["movie_reels"] is True
+            assert settings["min"] >= 60
+            assert src.type == "telegram"
+            assert src.video_url.startswith("/media/")
+            local = storage.local_path(src.video_url)
+            assert local is not None and local.is_file()
+            assert called == [wf_row.id]
+            st = await svc._state(db, 111)
+            assert st.state == "processing"
+            assert any("Movie received" in text for _, text in bot.sent)
+            assert any("ready. Queued" in text for _, _, text in bot.edits)
+
+    asyncio.run(run())
+
+
+def test_telegram_movie_import_failure_reports_and_resets_state(
+        db_env, tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    from app.application.usecases.telegram_control import TelegramControlService
+    from app.core.config import get_settings
+    from app.core.storage import Storage
+    from app.infrastructure.db_models import Source, WorkflowJob
+    from app.infrastructure.movies import telethon_big
+
+    async def run():
+        bot = _FakeBot()
+        svc = TelegramControlService(
+            bot, settings=get_settings(),
+            storage=Storage(local_dir=str(tmp_path / "media")),
+            friend_uc=_FakeUc(), clips_uc=_FakeUc(),
+            packaging_uc=_FakeUc(), publish_uc=_FakeUc())
+
+        async def fail_download(bot_username, message_id, dest_dir,
+                                progress_cb=None):
+            raise RuntimeError("Telegram message not found")
+
+        monkeypatch.setattr(telethon_big, "download_bot_message_media",
+                            fail_download)
+        async with db_env.get_session_factory()() as db:
+            await svc.handle_update(db, {
+                "update_id": 880003,
+                "message": {
+                    "message_id": 79,
+                    "from": {"id": 111},
+                    "chat": {"id": 111},
+                    "video": {
+                        "file_id": "vid-79",
+                        "file_name": "Missing.mp4",
+                        "file_size": 100,
+                        "mime_type": "video/mp4",
+                    },
+                },
+            })
+            await asyncio.gather(*list(svc._background))
+
+        async with db_env.get_session_factory()() as db:
+            assert not (await db.execute(select(Source))).scalars().all()
+            assert not (await db.execute(select(WorkflowJob))).scalars().all()
+            st = await svc._state(db, 111)
+            assert st.state == "idle"
+        assert any("Movie failed" in text for _, text in bot.sent)
+
+    asyncio.run(run())
+
+
+def test_telegram_rejects_non_video_document(db_env):
+    from app.application.usecases.telegram_control import TelegramControlService
+    from app.core.config import get_settings
+
+    async def run():
+        bot = _FakeBot()
+        svc = TelegramControlService(
+            bot, settings=get_settings(), storage=_FakeUc(),
+            friend_uc=_FakeUc(), clips_uc=_FakeUc(),
+            packaging_uc=_FakeUc(), publish_uc=_FakeUc())
+        async with db_env.get_session_factory()() as db:
+            await svc.handle_update(db, {
+                "update_id": 880002,
+                "message": {
+                    "message_id": 78,
+                    "from": {"id": 111},
+                    "chat": {"id": 111},
+                    "document": {
+                        "file_id": "doc-78",
+                        "file_name": "notes.pdf",
+                        "file_size": 100,
+                        "mime_type": "application/pdf",
+                    },
+                },
+            })
+            assert any("video or movie file" in text
+                       for _, text in bot.sent)
+            assert not svc._background
 
     asyncio.run(run())
