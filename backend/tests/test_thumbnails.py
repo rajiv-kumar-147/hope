@@ -70,6 +70,96 @@ def test_gemini_vision_sends_inline_image_and_json_mode(tmp_path, monkeypatch):
     assert captured["url"].endswith("gemini-2.0-flash:generateContent")
 
 
+def test_nova_vision_sends_data_url_without_response_format(tmp_path,
+                                                            monkeypatch):
+    from app.infrastructure.thumbnails import ai_selector
+
+    sheet = tmp_path / "sheet.jpg"
+    sheet.write_bytes(b"\xff\xd8fakejpeg")
+    captured = {}
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {
+                "content": '```json\n{"frame": 3, "text": "Stay tuned"}\n```'}}]}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured.update({"url": url, "headers": headers, "json": json})
+            return Resp()
+
+    monkeypatch.setattr(ai_selector.httpx, "AsyncClient", FakeClient)
+    raw = asyncio.run(ai_selector._nova_vision(
+        str(sheet), "pick", "nova-key", "nova-2-lite-v1"))
+    assert ai_selector._parse_choice(raw) == (2, "Stay tuned")
+    assert captured["url"] == "https://api.nova.amazon.com/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer nova-key"
+    assert "response_format" not in captured["json"]
+    parts = captured["json"]["messages"][0]["content"]
+    assert parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_choose_thumbnail_falls_back_from_gemini_to_nova(tmp_path,
+                                                         monkeypatch):
+    from app.infrastructure.clippers import ffmpeg_clipper
+    from app.infrastructure.thumbnails import ai_selector
+
+    ff = ffmpeg_clipper.get_ffmpeg_bin()
+    if not ff:
+        pytest.skip("ffmpeg not available")
+    video = tmp_path / "clip.mp4"
+    subprocess.run([
+        ff, "-y", "-f", "lavfi", "-i",
+        "testsrc2=size=360x640:rate=20:duration=3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
+    ], check=True, capture_output=True)
+
+    async def gemini_missing(sheet, prompt, key, model):
+        raise RuntimeError("gemini unavailable")
+
+    async def nova_ok(sheet, prompt, key, model):
+        return json.dumps({"frame": 4, "text": "Don't miss this"})
+
+    async def fake_with_credential(provider, fallback, operation):
+        if provider == "gemini":
+            raise RuntimeError("no gemini credentials")
+        assert provider == "nova"
+        return await operation("nova-test-key")
+
+    import app.infrastructure.credentials.runtime as runtime
+
+    monkeypatch.setattr(ai_selector, "_gemini_vision", gemini_missing)
+    monkeypatch.setattr(ai_selector, "_nova_vision", nova_ok)
+    monkeypatch.setattr(runtime, "with_credential", fake_with_credential)
+    monkeypatch.setenv("THUMBNAIL_VISION_PROVIDERS", "gemini,nova")
+    from app.core import config as cfg
+
+    cfg.get_settings.cache_clear()
+    try:
+        plan = asyncio.run(ai_selector.choose_thumbnail(
+            str(video), 3.0, context="Movie reel", ratio="9:16"))
+    finally:
+        cfg.get_settings.cache_clear()
+    assert plan is not None
+    assert plan["provider"] == "nova"
+    assert plan["frame"] == 3  # 0-based index of chosen frame 4
+    assert plan["text"] == "Don't miss this"
+
+
 def test_contact_sheet_and_ai_choice(tmp_path, monkeypatch):
     from app.infrastructure.clippers import ffmpeg_clipper
     from app.infrastructure.thumbnails import ai_selector

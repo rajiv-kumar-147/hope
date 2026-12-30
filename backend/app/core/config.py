@@ -214,10 +214,12 @@ class Settings(BaseSettings):
     # best frame from a numbered contact sheet and writes a short cover hook.
     # The final thumbnail is always rendered locally by FFmpeg (never a grid).
     CLIP_AI_THUMBNAILS: bool = True
-    THUMBNAIL_VISION_PROVIDERS: str = "gemini"  # optional fallbacks, e.g. "gemini,groq"
+    THUMBNAIL_VISION_PROVIDERS: str = "gemini,nova"
     THUMBNAIL_VISION_MODEL: str = "gemini-3.5-flash-lite"
     THUMBNAIL_VISION_MODEL_FALLBACKS: str = (
         "gemini-3.5-flash,gemini-3.1-flash-lite,gemini-flash-lite-latest")
+    THUMBNAIL_VISION_NOVA_MODEL: str = "nova-2-lite-v1"
+    THUMBNAIL_VISION_NOVA_MODEL_FALLBACKS: str = "nova-pro-v1"
     THUMBNAIL_VISION_GROQ_MODEL: str = "meta-llama/llama-4-scout-17b-16e-instruct"
     COHERE_SCRIPT_MODEL: str = "command-r-plus-08-2024"
     CEREBRAS_SCRIPT_MODEL: str = "gpt-oss-120b"

@@ -148,31 +148,64 @@ async def _gemini_vision(sheet: str, prompt: str, key: str, model: str) -> str:
     return data["candidates"][0]["content"]["parts"][0]["text"]
 
 
-async def _groq_vision(sheet: str, prompt: str, key: str, model: str) -> str:
-    if not key:
-        raise RuntimeError("groq key missing")
+def _openai_vision_body(model: str, prompt: str, sheet: str,
+                        *, json_mode: bool = True, max_tokens: int = 160) -> dict:
     b64 = base64.b64encode(Path(sheet).read_bytes()).decode("ascii")
-    url = "https://api.groq.com/openai/v1/chat/completions"
     body = {
-        "model": model, "temperature": 0.3, "max_tokens": 120,
+        "model": model, "temperature": 0.3, "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {
                 "url": f"data:image/jpeg;base64,{b64}"}},
         ]}],
-        "response_format": {"type": "json_object"},
     }
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    return body
+
+
+def _completion_text(data: dict) -> str:
+    content = (((data.get("choices") or [{}])[0].get("message") or {})
+               .get("content"))
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text") or "") for part in content
+            if isinstance(part, dict))
+    return str(content or "")
+
+
+async def _openai_vision(url: str, sheet: str, prompt: str, key: str,
+                         model: str, *, json_mode: bool = True,
+                         max_tokens: int = 160) -> str:
+    if not key:
+        raise RuntimeError("vision key missing")
+    body = _openai_vision_body(model, prompt, sheet, json_mode=json_mode,
+                               max_tokens=max_tokens)
     async with httpx.AsyncClient(timeout=45) as c:
         r = await c.post(url, headers={"Authorization": f"Bearer {key}"},
                          json=body)
-        if r.status_code == 400 and "response_format" in r.text:
+        if (json_mode and r.status_code == 400
+                and "response_format" in r.text):
             body.pop("response_format", None)
             r = await c.post(url, headers={"Authorization": f"Bearer {key}"},
                              json=body)
         r.raise_for_status()
         data = r.json()
-    return ((data.get("choices") or [{}])[0].get("message") or {}).get(
-        "content") or ""
+    return _completion_text(data)
+
+
+async def _groq_vision(sheet: str, prompt: str, key: str, model: str) -> str:
+    return await _openai_vision(
+        "https://api.groq.com/openai/v1/chat/completions",
+        sheet, prompt, key, model, max_tokens=120)
+
+
+async def _nova_vision(sheet: str, prompt: str, key: str, model: str) -> str:
+    # Amazon Nova rejects response_format; JSON is requested in the prompt and
+    # cleaned by _parse_choice (handles fenced JSON).
+    return await _openai_vision(
+        "https://api.nova.amazon.com/v1/chat/completions",
+        sheet, prompt, key, model, json_mode=False, max_tokens=240)
 
 
 async def choose_thumbnail(video: str, duration: float, *, context: str = "",
@@ -207,30 +240,34 @@ async def choose_thumbnail(video: str, duration: float, *, context: str = "",
             s = get_settings()
             available = {
                 "gemini": (
-                    "gemini", s.GEMINI_API_KEY,
+                    s.GEMINI_API_KEY,
                     getattr(s, "THUMBNAIL_VISION_MODEL",
                             "gemini-3.5-flash-lite"),
-                    _gemini_vision),
+                    "THUMBNAIL_VISION_MODEL_FALLBACKS", _gemini_vision),
+                "nova": (
+                    getattr(s, "NOVA_API_KEY", ""),
+                    getattr(s, "THUMBNAIL_VISION_NOVA_MODEL",
+                            "nova-2-lite-v1"),
+                    "THUMBNAIL_VISION_NOVA_MODEL_FALLBACKS", _nova_vision),
                 "groq": (
-                    "groq", s.GROQ_API_KEY,
+                    s.GROQ_API_KEY,
                     getattr(s, "THUMBNAIL_VISION_GROQ_MODEL",
                             "meta-llama/llama-4-scout-17b-16e-instruct"),
-                    _groq_vision),
+                    "", _groq_vision),
             }
             wanted = [p.strip().lower() for p in str(
-                getattr(s, "THUMBNAIL_VISION_PROVIDERS", "gemini")
-                or "gemini").split(",") if p.strip()]
+                getattr(s, "THUMBNAIL_VISION_PROVIDERS", "gemini,nova")
+                or "gemini,nova").split(",") if p.strip()]
             for name in wanted:
                 entry = available.get(name)
                 if entry is None:
                     continue
-                name, fallback_key, model, adapter = entry
+                fallback_key, model, fallback_attr, adapter = entry
                 models = [model]
-                if name == "gemini":
+                if fallback_attr:
                     models += [
                         m.strip() for m in str(getattr(
-                            s, "THUMBNAIL_VISION_MODEL_FALLBACKS", "")
-                            or "").split(",")
+                            s, fallback_attr, "") or "").split(",")
                         if m.strip() and m.strip() != model]
                 for candidate_model in models:
                     if not candidate_model:
